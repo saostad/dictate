@@ -19,6 +19,12 @@ enum Engine {
 
 pub struct Asr {
     engine: Engine,
+    cpu_fallback: Option<CpuFallback>,
+}
+
+struct CpuFallback {
+    dir: std::path::PathBuf,
+    threads: usize,
 }
 
 pub(crate) fn shared_environment() -> anyhow::Result<Environment> {
@@ -388,11 +394,23 @@ impl Asr {
     /// the benchmark uses this to measure 1 and 2 threads through the real
     /// constructor parameter.
     pub(crate) fn load_with_threads(dir: &Path, threads: usize) -> anyhow::Result<Self> {
-        let model = load_inner(dir, threads)
+        let directml = directml_enabled(dir);
+        let model = load_inner(dir, threads, directml)
             .with_context(|| format!("Loading speech model from {} failed", dir.display()))?;
-        eprintln!("using {threads} threads");
+        eprintln!(
+            "using {threads} threads ({})",
+            if directml {
+                "DirectML encoder, CPU decoder"
+            } else {
+                "CPU"
+            }
+        );
         Ok(Self {
             engine: Engine::Parakeet(model),
+            cpu_fallback: directml.then(|| CpuFallback {
+                dir: dir.to_path_buf(),
+                threads,
+            }),
         })
     }
 
@@ -415,6 +433,7 @@ impl Asr {
         eprintln!("using {threads} threads");
         Ok(Self {
             engine: Engine::Fluid(model),
+            cpu_fallback: None,
         })
     }
 
@@ -432,6 +451,7 @@ impl Asr {
             .with_context(|| format!("Loading Whisper model from {} failed", path.display()))?;
         Ok(Self {
             engine: Engine::Whisper(model),
+            cpu_fallback: None,
         })
     }
 
@@ -447,41 +467,66 @@ impl Asr {
     }
 
     pub fn transcribe(&mut self, samples: &[f32]) -> anyhow::Result<String> {
-        match &mut self.engine {
-            Engine::Parakeet(model) => {
-                let result = model.transcribe_samples(samples.to_vec(), 16_000, 1, None)?;
-                Ok(result.text.trim().to_string())
-            }
-            Engine::Fluid(model) => Ok(model.transcribe(samples)?.trim().to_string()),
+        let result = match &mut self.engine {
+            Engine::Parakeet(model) => model
+                .transcribe_samples(samples.to_vec(), 16_000, 1, None)
+                .map(|result| result.text.trim().to_string())
+                .map_err(anyhow::Error::from),
+            Engine::Fluid(model) => model
+                .transcribe(samples)
+                .map(|text| text.trim().to_string()),
             Engine::Whisper(model) => model.transcribe(samples),
+        };
+        match result {
+            Err(err) if self.activate_cpu_fallback(&err)? => self.transcribe(samples),
+            result => result,
         }
     }
 
     /// Transcribe with word-level timestamps (seconds).
     pub fn transcribe_words(&mut self, samples: &[f32]) -> anyhow::Result<Vec<Word>> {
-        match &mut self.engine {
-            Engine::Parakeet(model) => {
-                let result = model.transcribe_samples(
-                    samples.to_vec(),
-                    16_000,
-                    1,
-                    Some(TimestampMode::Words),
-                )?;
-                Ok(result
-                    .tokens
-                    .into_iter()
-                    .map(|token| Word {
-                        text: token.text,
-                        start: token.start,
-                        end: token.end,
-                    })
-                    .collect())
-            }
+        let result = match &mut self.engine {
+            Engine::Parakeet(model) => model
+                .transcribe_samples(samples.to_vec(), 16_000, 1, Some(TimestampMode::Words))
+                .map(|result| {
+                    result
+                        .tokens
+                        .into_iter()
+                        .map(|token| Word {
+                            text: token.text,
+                            start: token.start,
+                            end: token.end,
+                        })
+                        .collect()
+                })
+                .map_err(anyhow::Error::from),
             Engine::Fluid(model) => model.transcribe_words(samples),
             Engine::Whisper(_) => {
                 anyhow::bail!("Whisper Tiny English does not expose word timestamps")
             }
+        };
+        match result {
+            Err(err) if self.activate_cpu_fallback(&err)? => self.transcribe_words(samples),
+            result => result,
         }
+    }
+
+    fn activate_cpu_fallback(&mut self, inference_error: &anyhow::Error) -> anyhow::Result<bool> {
+        let Some(fallback) = self.cpu_fallback.take() else {
+            return Ok(false);
+        };
+        eprintln!(
+            "warning: DirectML inference failed ({inference_error:#}); reloading the encoder on CPU and retrying"
+        );
+        self.engine = Engine::Parakeet(
+            load_inner(&fallback.dir, fallback.threads, false).with_context(|| {
+                format!(
+                    "DirectML inference failed and the CPU fallback from {} could not be loaded",
+                    fallback.dir.display()
+                )
+            })?,
+        );
+        Ok(true)
     }
 
     /// Transcribe one streaming segment, returning the kept words, the
@@ -536,12 +581,59 @@ impl Asr {
     }
 }
 
-fn load_inner(dir: &Path, threads: usize) -> anyhow::Result<ParakeetTDT> {
+#[cfg(target_os = "windows")]
+fn directml_enabled(dir: &Path) -> bool {
+    let fluid_pro = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "fluid-speech-pro-onnx");
+    directml_policy(crate::config::gpu_on(), fluid_pro, crate::config::mode())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn directml_enabled(_dir: &Path) -> bool {
+    false
+}
+
+fn directml_policy(gpu: bool, fluid_pro: bool, mode: crate::config::Mode) -> bool {
+    gpu && (fluid_pro || mode == crate::config::Mode::Whole)
+}
+
+fn load_inner(dir: &Path, threads: usize, directml: bool) -> anyhow::Result<ParakeetTDT> {
     let env = shared_environment()?;
-    let config = ExecutionConfig::new()
-        .with_environment(env)
+    let encoder = ExecutionConfig::new()
+        .with_environment(env.clone())
         .with_intra_threads(threads);
-    Ok(ParakeetTDT::from_pretrained(dir, Some(config))?)
+    #[cfg(target_os = "windows")]
+    let encoder = if directml {
+        encoder.with_custom_configure(|builder| {
+            Ok(builder.with_execution_providers([
+                parakeet_rs::ort::ep::DirectML::default()
+                    .with_performance_preference(
+                        parakeet_rs::ort::ep::directml::PerformancePreference::HighPerformance,
+                    )
+                    .build(),
+                parakeet_rs::ort::ep::CPU::default()
+                    .build()
+                    .error_on_failure(),
+            ])?)
+        })
+    } else {
+        encoder
+    };
+    #[cfg(not(target_os = "windows"))]
+    let encoder = {
+        let _ = directml;
+        encoder
+    };
+    let joint = ExecutionConfig::new()
+        .with_environment(env)
+        .with_intra_threads(1);
+    Ok(ParakeetTDT::from_pretrained_with_joint_config(
+        dir,
+        Some(encoder),
+        Some(joint),
+    )?)
 }
 
 #[cfg(test)]
@@ -576,6 +668,14 @@ mod tests {
     #[test]
     fn intra_threads_stays_in_range() {
         assert!((1..=16).contains(&intra_threads()));
+    }
+
+    #[test]
+    fn directml_prefers_whole_recordings_and_fluid_pro() {
+        assert!(directml_policy(true, false, crate::config::Mode::Whole));
+        assert!(!directml_policy(true, false, crate::config::Mode::Pauses));
+        assert!(directml_policy(true, true, crate::config::Mode::Pauses));
+        assert!(!directml_policy(false, true, crate::config::Mode::Whole));
     }
 
     fn word(text: &str, start: f32, end: f32) -> Word {

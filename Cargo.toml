@@ -63,6 +63,7 @@ whisper-rs = { version = "0.16.0", features = ["raw-api", "vulkan"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["raw-api", "vulkan"] }
+parakeet-rs = { version = "0.4.1", default-features = false, features = ["cpu", "api-28", "directml"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFMachPort", "CFRunLoop"] }

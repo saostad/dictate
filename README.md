@@ -146,9 +146,10 @@ switch a Linux checkout away from that variable, run
 `-march=native`); override the `GGML_*`/`WHISPER_*` variables in your shell
 when targeting a different CPU class.
 
-On Windows, Whisper runs on the GPU through Vulkan, so the build also needs
-the [Vulkan SDK](https://vulkan.lunarg.com/) (`VULKAN_SDK` set by its
-installer). From PowerShell:
+On Windows, Whisper runs on the GPU through Vulkan and supported ONNX
+encoders use DirectML, so the build still needs the
+[Vulkan SDK](https://vulkan.lunarg.com/) (`VULKAN_SDK` set by its installer).
+From PowerShell:
 
 ```powershell
 winget install -e --id LLVM.LLVM
@@ -339,7 +340,8 @@ restarting the daemon:
 - **Shortcut**: choose a preset or record your own keys, including on Wayland.
   Hyprland setup checks conflicts and backs up the user config; other
   Wayland desktops confirm the actual binding through their portal.
-- **General**: start at login, sound cues, notifications.
+- **General**: start at login, sound cues, notifications, and GPU acceleration
+  for Whisper and supported Windows ONNX models.
 - **Dictionary**: shows how many word replacements are active and opens
   `dictionary.txt` for editing (see [Custom dictionary](#custom-dictionary)).
 - **About**: version, open the log, check for updates.
@@ -760,7 +762,7 @@ weights and the Moonshine v0.1.5 runtime are MIT, downloaded at runtime by
 `dictate download --moonshine` — not bundled. See
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for exact pins and notices.
 
-### Whisper GPU (Linux and Windows)
+### GPU acceleration (Linux and Windows)
 
 Linux x86_64 and aarch64 builds support Vulkan, alongside Windows Vulkan support.
 macOS is unchanged. Linux and Windows releases include the Vulkan loader beside
@@ -790,6 +792,16 @@ with `DICTATE_GPU=0` / `DICTATE_GPU=1`. Changes apply at the next model load.
 The bundled Vulkan loader satisfies a hard runtime dependency: whisper-rs-sys statically
 links ggml backends; its dynamic backend mode requires shared ggml libraries
 and a different build/packaging arrangement.
+
+Windows ONNX inference also uses DirectML for compatible large encoders.
+Parakeet's encoder uses it in Whole mode, while Fluid Speech Pro uses it in
+Whole and Pauses; Fluid Speech Mini and Nemotron stay on CPU because their
+graphs either do not support the provider or do not benefit from it. Tiny
+per-token decoder/joint graphs stay on CPU to avoid a GPU round trip for every
+token. DirectML selects the high-performance DX12 adapter and falls back to a
+CPU reload/retry if inference fails on a particular driver. Whisper enables
+Vulkan flash attention for Whole mode; short Pauses segments retain the faster
+ordinary kernel path.
 
 ## HTTP API
 

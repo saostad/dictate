@@ -57,8 +57,8 @@ JSON goes to stdout; progress and diagnostics go to stderr.
 
 Options:
   --engine <name>       standard, fluid, fluid-pro, whisper, live, or moonshine (required)
-  --threads <setting>   default, 1, 2; moonshine also accepts runtime-default.
-                        Moonshine has no exact 2-thread API.
+  --threads <setting>   default or 1..=64; moonshine also accepts runtime-default.
+                        Moonshine has no exact multi-thread API.
   --corpus <manifest>   portable corpus manifest (default tests/fixtures/benchmark-corpus.json)
   --jfk <file.wav>      public-domain JFK reference (default tests/fixtures/jfk.wav)
   --runs <n>            warmed JFK repetitions (default 5)
@@ -123,6 +123,7 @@ enum ThreadChoice {
     Default,
     One,
     Two,
+    Count(usize),
     RuntimeDefault,
 }
 
@@ -133,16 +134,21 @@ impl ThreadChoice {
             "1" => Some(Self::One),
             "2" => Some(Self::Two),
             "runtime-default" => Some(Self::RuntimeDefault),
-            _ => None,
+            value => value
+                .parse::<usize>()
+                .ok()
+                .filter(|count| (3..=64).contains(count))
+                .map(Self::Count),
         }
     }
 
-    fn as_str(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::Default => "default",
-            Self::One => "1",
-            Self::Two => "2",
-            Self::RuntimeDefault => "runtime-default",
+            Self::Default => "default".to_string(),
+            Self::One => "1".to_string(),
+            Self::Two => "2".to_string(),
+            Self::Count(count) => count.to_string(),
+            Self::RuntimeDefault => "runtime-default".to_string(),
         }
     }
 }
@@ -161,7 +167,7 @@ struct Options {
 
 #[derive(Debug, Clone)]
 struct ThreadInfo {
-    requested: &'static str,
+    requested: String,
     /// Exact native thread count, when the API has one. Moonshine's runtime
     /// default is deliberately `None`: it is not exactly two threads.
     effective: Option<usize>,
@@ -365,13 +371,14 @@ fn resolve_threads(engine: Engine, choice: ThreadChoice) -> anyhow::Result<Threa
                 ThreadChoice::Default => asr::intra_threads(),
                 ThreadChoice::One => 1,
                 ThreadChoice::Two => 2,
+                ThreadChoice::Count(count) => count,
                 ThreadChoice::RuntimeDefault => bail!(
                     "--threads runtime-default applies only to Moonshine; use default, 1 or 2 for {}",
                     engine.as_str()
                 ),
             };
             Ok(ThreadInfo {
-                requested: choice.as_str(),
+                requested: choice.label(),
                 effective: Some(effective),
                 policy: if choice == ThreadChoice::Default {
                     "app default: ONNX Runtime intra-op threads = available parallelism clamped to 1..=16".to_string()
@@ -386,12 +393,13 @@ fn resolve_threads(engine: Engine, choice: ThreadChoice) -> anyhow::Result<Threa
                 ThreadChoice::Default => config::small_model_threads(),
                 ThreadChoice::One => 1,
                 ThreadChoice::Two => 2,
+                ThreadChoice::Count(count) => count,
                 ThreadChoice::RuntimeDefault => bail!(
                     "--threads runtime-default applies only to Moonshine; use default, 1 or 2 for whisper"
                 ),
             };
             Ok(ThreadInfo {
-                requested: choice.as_str(),
+                requested: choice.label(),
                 effective: Some(effective),
                 policy: if choice == ThreadChoice::Default {
                     "app default: half the logical CPUs, capped at 2 (isolated from user config)"
@@ -406,12 +414,12 @@ fn resolve_threads(engine: Engine, choice: ThreadChoice) -> anyhow::Result<Threa
             let selected = match choice {
                 ThreadChoice::Default | ThreadChoice::One => MoonshineThreads::Single,
                 ThreadChoice::RuntimeDefault => MoonshineThreads::RuntimeDefault,
-                ThreadChoice::Two => bail!(
+                ThreadChoice::Two | ThreadChoice::Count(_) => bail!(
                     "Moonshine's pinned native API has no exact two-thread setting. Use --threads 1 or --threads runtime-default"
                 ),
             };
             Ok(ThreadInfo {
-                requested: choice.as_str(),
+                requested: choice.label(),
                 effective: (selected == MoonshineThreads::Single).then_some(1),
                 policy: match selected {
                     MoonshineThreads::Single => {
@@ -826,7 +834,7 @@ fn runtime_json(dirs: &[PathBuf], model_dir: &Path) -> anyhow::Result<Value> {
 fn options_json(options: &Options) -> Value {
     json!({
         "engine": options.engine.as_str(),
-        "threads": options.threads.as_str(),
+        "threads": options.threads.label(),
         "corpus": options.corpus.display().to_string(),
         "jfk": options.jfk.display().to_string(),
         "runs": options.runs,
@@ -920,7 +928,7 @@ fn error_document(options: &Options, stage: &str, err: &anyhow::Error) -> Value 
         "engine": options.engine.as_str(),
         "engine_label": options.engine.label(),
         "threads": {
-            "requested": options.threads.as_str(),
+            "requested": options.threads.label(),
             "effective": Value::Null,
         },
         "options": options_json(options),
@@ -2022,6 +2030,9 @@ mod tests {
         assert_eq!(options.paced_runs, 3);
         assert!(!options.quick);
 
+        let args = vec!["--engine=standard".to_string(), "--threads=8".to_string()];
+        assert_eq!(parse_args(&args).unwrap().threads, ThreadChoice::Count(8));
+
         let args = vec![
             "--engine=moonshine".to_string(),
             "--threads".to_string(),
@@ -2054,6 +2065,7 @@ mod tests {
         assert_eq!(one.effective, Some(1));
         let runtime = resolve_threads(Engine::Moonshine, ThreadChoice::RuntimeDefault).unwrap();
         assert_eq!(runtime.effective, None);
+        assert!(resolve_threads(Engine::Moonshine, ThreadChoice::Count(8)).is_err());
         assert!(
             runtime.json()["moonshine_policy"]
                 .as_str()

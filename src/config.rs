@@ -321,7 +321,8 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 static SPEECH_MODEL: AtomicU8 = AtomicU8::new(0);
 /// Effective inference-thread setting for the small engines (file + env).
 static INFERENCE_THREADS: AtomicU8 = AtomicU8::new(0);
-/// Effective "use the GPU" switch (file + `DICTATE_GPU`), read at model load.
+/// Effective GPU switch for Whisper and supported ONNX encoders (file +
+/// `DICTATE_GPU`), read at model load.
 static GPU_ON: AtomicBool = AtomicBool::new(true);
 
 /// Combine one bool setting with its env override: unset env keeps the file
@@ -903,7 +904,7 @@ fn render(settings: &Settings) -> String {
         text.push_str(&format!("# Last Whole/Pauses model, retained for returning from Live and startup fallback.\nbatch_model = \"{}\"\n", settings.model.as_str()));
     }
     text.push_str(&format!(
-        "# Run Whisper on the GPU when one is available. Applies the next time a model loads.\ngpu = {}\n",
+        "# Use the GPU for Whisper and supported ONNX encoders when one is available. Applies the next time a model loads.\ngpu = {}\n",
         settings.gpu
     ));
     for key in crate::server_settings::ServerSettings::KEYS {

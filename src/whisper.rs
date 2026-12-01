@@ -333,7 +333,11 @@ impl Whisper {
         if gpu_requested {
             params.gpu_device(crate::whisper_device::preferred_gpu_device());
         }
-        params.flash_attn(false);
+        params.flash_attn(
+            gpu_requested
+                && cfg!(target_os = "windows")
+                && crate::config::mode() == crate::config::Mode::Whole,
+        );
         let context = WhisperContext::new_with_params(path, params).with_context(|| {
             format!(
                 "Loading Whisper Tiny English from {} failed. Delete that file and run \"dictate download --whisper\" again",

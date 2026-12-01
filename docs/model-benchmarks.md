@@ -145,6 +145,10 @@ Useful filters:
 --strict
 ```
 
+The Rust benchmark command also accepts any explicit count from `1` through
+`64` for a one-off thread sweep. The Python orchestrator intentionally keeps
+its stable `default`, `1`, `2` matrix so reports remain comparable.
+
 `--strict` exits nonzero if any configuration failed. By default failures are
 kept in the report and the command still exits 0 after writing it. A failing
 configuration does not stop the remaining ones.
@@ -179,7 +183,7 @@ The default matrix is 14 processes:
 
 Thread semantics:
 
-- `standard`, `fluid`, `live`: native ONNX Runtime intra-op threads passed
+- `standard`, `fluid`, `fluid-pro`, `live`: native ONNX Runtime intra-op threads passed
   through the real constructor. `default` is `asr::intra_threads()` (available
   parallelism clamped to 1..=16).
 - `whisper`: `whisper.cpp` `n_threads`. `default` is

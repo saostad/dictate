@@ -1154,7 +1154,7 @@ fn general_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<PageAct
     }
     explain(
         ui,
-        "Run Whisper on the graphics card when available. Applies the next time Whisper loads.",
+        "Run Whisper and supported ONNX encoders on the graphics card when available. Applies the next time a model loads.",
     );
     if let Some(device) = crate::whisper_device::last() {
         ui.label(format!("Whisper last ran on: {device}"));

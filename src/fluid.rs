@@ -879,9 +879,9 @@ fn argmax(values: &[f32]) -> usize {
     best
 }
 
-/// Open one ONNX Runtime session: CPU, `threads` intra-op threads, and the
-/// CPU memory arena and memory pattern disabled (the conv front end's
-/// activations are freed between runs instead of staying in an arena).
+/// Open one ONNX Runtime session: CPU, `threads` intra-op threads, with
+/// memory-pattern optimization disabled because Pauses feeds dynamic shapes.
+/// The CPU arena stays enabled so repeated segments reuse activation buffers.
 fn open_session(env: &Environment, path: &Path, threads: usize) -> anyhow::Result<Session> {
     let mut builder = Session::builder(env)
         .with_context(|| {
@@ -894,7 +894,6 @@ fn open_session(env: &Environment, path: &Path, threads: usize) -> anyhow::Resul
         .map_err(|err| anyhow::anyhow!("Could not configure {}: {err:?}", path.display()))?
         .with_intra_threads(threads)
         .map_err(|err| anyhow::anyhow!("Could not configure {}: {err:?}", path.display()))?;
-    ortsys![unsafe DisableCpuMemArena(builder.ptr_mut())?];
     ortsys![unsafe DisableMemPattern(builder.ptr_mut())?];
     builder
         .commit_from_file(path)

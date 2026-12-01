@@ -715,8 +715,7 @@ fn push_samples<T>(
     if !data.is_empty() {
         callbacks.fetch_add(1, Ordering::Relaxed);
     }
-    let interleaved: Vec<f32> = data.iter().map(|&s| f32::from_sample(s)).collect();
-    let mono = downmix(&interleaved, channels);
+    let mono = downmix_samples(data, channels);
     match samples.lock() {
         Ok(mut buffer) => buffer.extend_from_slice(&mono),
         Err(_) => store_stream_error(
@@ -724,6 +723,22 @@ fn push_samples<T>(
             "microphone sample buffer lock was poisoned".to_string(),
         ),
     }
+}
+
+fn downmix_samples<T>(interleaved: &[T], channels: usize) -> Vec<f32>
+where
+    T: cpal::Sample + Copy,
+    f32: FromSample<T>,
+{
+    if channels == 0 {
+        return Vec::new();
+    }
+    let mut mono = Vec::with_capacity(interleaved.len() / channels);
+    for frame in interleaved.chunks(channels) {
+        let sum: f32 = frame.iter().map(|&sample| f32::from_sample(sample)).sum();
+        mono.push(sum / frame.len() as f32);
+    }
+    mono
 }
 
 /// Record the first stream error. Never panics, even on a poisoned mutex.
@@ -767,6 +782,15 @@ mod tests {
     fn downmix_mono_passes_through() {
         let samples = vec![0.25, -0.5, 1.0];
         assert_eq!(downmix(&samples, 1), samples);
+    }
+
+    #[test]
+    fn callback_downmix_converts_without_intermediate_buffer() {
+        assert_eq!(
+            downmix_samples::<i16>(&[i16::MIN, i16::MIN, i16::MAX, i16::MAX], 2),
+            [-1.0, 1.0 - 1.0 / 32768.0]
+        );
+        assert!(downmix_samples::<f32>(&[0.5], 0).is_empty());
     }
 
     #[test]
