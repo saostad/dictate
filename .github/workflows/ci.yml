@@ -24,7 +24,7 @@ jobs:
       sha: ${{ steps.version.outputs.sha }}
       release: ${{ steps.version.outputs.release }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Choose the version
@@ -62,7 +62,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev pkg-config libvulkan-dev glslc libclang-dev
@@ -137,7 +137,7 @@ jobs:
     env:
       DICTATE_MODEL_DIR: ${{ github.workspace }}/.model
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.sha }}
       - name: Set the release version
@@ -177,23 +177,23 @@ jobs:
           # See the check job: a stale cached whisper.cpp shipped BMI2 in
           # v0.12.0 and crashed Sandy Bridge CPUs with SIGILL.
           key: release-${{ matrix.asset }}-${{ hashFiles('.cargo/config.toml') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .model
           key: parakeet-tdt-0.6b-v2-int8-0bbb45a
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: nemotron-streaming-en-0.6b-int8
           key: nemotron-en-0.6b-int8-95df6c8
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: fluid-speech-mini-onnx
           key: fluid-speech-mini-onnx-fc59262
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: whisper-tiny-en
           key: whisper-tiny-en-q8_0-5bc2b3860aa151a4
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: runner.os == 'Linux'
         with:
           path: |
@@ -426,7 +426,7 @@ jobs:
           PYTHON=python3
           if [ "$RUNNER_OS" = Windows ]; then BIN="$BIN.exe"; PYTHON=python; fi
           "$PYTHON" -I scripts/check-real-models.py "$BIN"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.release != 'none' && runner.os != 'Windows'
         with:
           retention-days: 1
@@ -434,7 +434,7 @@ jobs:
           path: |
             ${{ matrix.asset }}.tar.gz
             ${{ matrix.asset }}.tar.gz.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.release != 'none' && runner.os == 'Windows'
         with:
           retention-days: 1
@@ -453,7 +453,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: needs.version.outputs.release == 'main'
         with:
           ref: ${{ needs.version.outputs.sha }}
@@ -490,7 +490,7 @@ jobs:
           git tag -f "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
           echo "publish=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: steps.tag.outputs.publish != 'false'
         with:
           merge-multiple: true
