@@ -595,6 +595,7 @@ fn directml_enabled(_dir: &Path) -> bool {
     false
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn directml_policy(gpu: bool, fluid_pro: bool, mode: crate::config::Mode) -> bool {
     gpu && (fluid_pro || mode == crate::config::Mode::Whole)
 }
