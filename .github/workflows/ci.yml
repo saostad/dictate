@@ -174,7 +174,7 @@ jobs:
       - name: Smoke test
         run: |
           if (-not (Test-Path "target\$env:TARGET\release\vulkan-1.dll")) { throw "Bundled Vulkan loader missing" }
-          .\target\$env:TARGET\release\dictate.exe help
+          & ".\target\$env:TARGET\release\dictate.exe" help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Download models
         shell: bash
