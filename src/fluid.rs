@@ -63,7 +63,28 @@ pub(crate) struct Config {
     pub(crate) frontend_chunk_frames: usize,
 }
 
+/// The log-mel front end settings. Fluid and the Cohere Transcribe models
+/// compute the same normalized Parakeet-style features from these values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MelSettings {
+    pub(crate) n_fft: usize,
+    pub(crate) hop_length: usize,
+    pub(crate) win_length: usize,
+    pub(crate) preemphasis: Option<f32>,
+    pub(crate) num_mel_bins: usize,
+}
+
 impl Config {
+    pub(crate) fn mel(&self) -> MelSettings {
+        MelSettings {
+            n_fft: self.n_fft,
+            hop_length: self.hop_length,
+            win_length: self.win_length,
+            preemphasis: self.preemphasis,
+            num_mel_bins: self.num_mel_bins,
+        }
+    }
+
     fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read {}", path.display()))?;
@@ -292,7 +313,7 @@ pub(crate) struct NpyF32 {
 }
 
 impl NpyF32 {
-    fn load(path: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
         parse_npy_f32(&bytes).with_context(|| format!("Could not parse {}", path.display()))
@@ -435,7 +456,7 @@ pub(crate) fn hann_window(n_fft: usize, win: usize) -> Vec<f64> {
 /// Log-mel features: `([1, T, mels] f32, [1, T] i64 mask, T)`.
 pub(crate) fn log_mel(
     samples: &[f32],
-    config: &Config,
+    config: &MelSettings,
     filters: &NpyF32,
 ) -> anyhow::Result<(Vec<f32>, Vec<i64>, usize)> {
     let bins = config.n_fft / 2 + 1;
@@ -615,7 +636,7 @@ impl FluidModel {
     }
 
     fn transcribe_pass(&mut self, samples: &[f32]) -> anyhow::Result<String> {
-        let (features, mask, frames) = log_mel(samples, &self.config, &self.filters)?;
+        let (features, mask, frames) = log_mel(samples, &self.config.mel(), &self.filters)?;
         let (encoded, encoded_frames, valid) = self.encode(&features, mask, frames)?;
         let tokens = self.greedy_tdt(&encoded, encoded_frames, valid)?;
         let ids = tokens.iter().map(|(id, _)| *id).collect::<Vec<_>>();
@@ -623,7 +644,7 @@ impl FluidModel {
     }
 
     fn transcribe_words_pass(&mut self, samples: &[f32]) -> anyhow::Result<Vec<Word>> {
-        let (features, mask, frames) = log_mel(samples, &self.config, &self.filters)?;
+        let (features, mask, frames) = log_mel(samples, &self.config.mel(), &self.filters)?;
         let (encoded, encoded_frames, valid) = self.encode(&features, mask, frames)?;
         let tokens = self.greedy_tdt(&encoded, encoded_frames, valid)?;
         Ok(self.tokenizer.words(&tokens))
@@ -882,7 +903,11 @@ fn argmax(values: &[f32]) -> usize {
 /// Open one ONNX Runtime session: CPU, `threads` intra-op threads, with
 /// memory-pattern optimization disabled because Pauses feeds dynamic shapes.
 /// The CPU arena stays enabled so repeated segments reuse activation buffers.
-fn open_session(env: &Environment, path: &Path, threads: usize) -> anyhow::Result<Session> {
+pub(crate) fn open_session(
+    env: &Environment,
+    path: &Path,
+    threads: usize,
+) -> anyhow::Result<Session> {
     let mut builder = Session::builder(env)
         .with_context(|| {
             format!(
@@ -1026,7 +1051,7 @@ mod tests {
         let samples = (0..1000)
             .map(|index| (index as f32 * 0.1).sin() * 0.5)
             .collect::<Vec<_>>();
-        let (mel, mask, frames) = log_mel(&samples, &config, &filters).unwrap();
+        let (mel, mask, frames) = log_mel(&samples, &config.mel(), &filters).unwrap();
         assert_eq!(frames, 1 + samples.len() / config.hop_length);
         assert_eq!(mel.len(), frames * config.num_mel_bins);
         assert_eq!(mask.len(), frames);

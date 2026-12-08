@@ -48,6 +48,50 @@ const FLUID_PRO_FILES: &[(&str, u64)] = &[
     ("vocab.txt", 93_939),
 ];
 
+/// A model pinned to one Hugging Face revision, each file by exact size.
+struct PinnedModel {
+    label: &'static str,
+    dir_name: &'static str,
+    base_url: &'static str,
+    revision: &'static str,
+    download_flag: &'static str,
+    files: &'static [(&'static str, u64)],
+}
+
+/// Cohere Transcribe 2.0 fine-tuned for Persian (2B), INT8 ONNX export.
+const PERSIAN: PinnedModel = PinnedModel {
+    label: "Persian 2B (Cohere Transcribe)",
+    dir_name: "cohere-transcribe-2.0-fa-int8",
+    base_url: "https://huggingface.co/saostad/cohere-transcribe-2.0-fa/resolve",
+    revision: "e2d4c78f68be6e4d81eb6953fa9062f65cb1983f",
+    download_flag: "--persian",
+    files: &[
+        ("onnx/encoder_int8.onnx", 2_794_910),
+        ("onnx/encoder_int8.onnx.data", 2_690_633_728),
+        ("onnx/decoder_int8.onnx", 596_805),
+        ("onnx/decoder_int8.onnx.data", 218_206_208),
+        ("onnx/mel_filters.npy", 131_712),
+        ("onnx/dictate.json", 808),
+        ("tokenizer.json", 1_816_684),
+    ],
+};
+
+/// Cohere Transcribe 2.0 Nano fine-tuned for Persian (450M), INT8 ONNX export.
+const PERSIAN_NANO: PinnedModel = PinnedModel {
+    label: "Persian Nano (Cohere Transcribe)",
+    dir_name: "cohere-transcribe-2.0-nano-fa-int8",
+    base_url: "https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/resolve",
+    revision: "3dba79ea7efefe06941b03109b2b1e4053896d4b",
+    download_flag: "--persian-nano",
+    files: &[
+        ("onnx/encoder_int8.onnx", 489_878_815),
+        ("onnx/decoder_int8.onnx", 151_455_970),
+        ("onnx/mel_filters.npy", 131_712),
+        ("onnx/dictate.json", 813),
+        ("tokenizer.json", 1_816_684),
+    ],
+};
+
 const VAD_URL: &str = "https://github.com/snakers4/silero-vad/raw/1e261b036686cd0017d500ee96acd1c4ba572a9d/src/silero_vad/data/silero_vad.onnx";
 const VAD_DIR_NAME: &str = "silero-vad-v6";
 const VAD_FILE_NAME: &str = "silero_vad.onnx";
@@ -506,6 +550,94 @@ where
     download_vad()
 }
 
+fn pinned_dir(model: &PinnedModel) -> anyhow::Result<PathBuf> {
+    Ok(sibling_dir_for(&model_dir()?, model.dir_name))
+}
+
+fn pinned_dir_checked(model: &PinnedModel) -> anyhow::Result<PathBuf> {
+    let dir = pinned_dir(model)?;
+    for (remote, size) in model.files {
+        let name = local_file_name(remote);
+        anyhow::ensure!(
+            dir.join(name)
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *size),
+            "Model file {name} is missing or incomplete in {}. Run \"dictate download {}\" (about {} MB).",
+            dir.display(),
+            model.download_flag,
+            pinned_size(model) / MB
+        );
+    }
+    Ok(dir)
+}
+
+fn pinned_size(model: &PinnedModel) -> u64 {
+    model.files.iter().map(|(_, size)| size).sum()
+}
+
+/// Download a pinned model plus the voice detector Pauses needs.
+fn download_pinned<F>(model: &PinnedModel, progress: F) -> anyhow::Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    download_files_with_progress(
+        &pinned_dir(model)?,
+        model.base_url,
+        model.revision,
+        model.files,
+        progress,
+    )?;
+    download_vad()
+}
+
+fn download_pinned_cli(model: &PinnedModel) -> anyhow::Result<()> {
+    download_pinned(model, |_, _| {})?;
+    eprintln!("{} ready in {}", model.label, pinned_dir(model)?.display());
+    Ok(())
+}
+
+/// The Persian 2B model directory. Creates nothing.
+pub fn persian_model_dir() -> anyhow::Result<PathBuf> {
+    pinned_dir(&PERSIAN)
+}
+
+/// The Persian 2B model directory, checked file by file.
+pub fn persian_model_dir_checked() -> anyhow::Result<PathBuf> {
+    pinned_dir_checked(&PERSIAN)
+}
+
+pub fn download_persian() -> anyhow::Result<()> {
+    download_pinned_cli(&PERSIAN)
+}
+
+pub fn download_persian_files_with_progress<F>(progress: F) -> anyhow::Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    download_pinned(&PERSIAN, progress)
+}
+
+/// The Persian Nano model directory. Creates nothing.
+pub fn persian_nano_model_dir() -> anyhow::Result<PathBuf> {
+    pinned_dir(&PERSIAN_NANO)
+}
+
+/// The Persian Nano model directory, checked file by file.
+pub fn persian_nano_model_dir_checked() -> anyhow::Result<PathBuf> {
+    pinned_dir_checked(&PERSIAN_NANO)
+}
+
+pub fn download_persian_nano() -> anyhow::Result<()> {
+    download_pinned_cli(&PERSIAN_NANO)
+}
+
+pub fn download_persian_nano_files_with_progress<F>(progress: F) -> anyhow::Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    download_pinned(&PERSIAN_NANO, progress)
+}
+
 /// Download Whisper Tiny English plus the voice detector Pauses needs, without
 /// downloading the 660 MB Parakeet model.
 pub fn download_whisper() -> anyhow::Result<()> {
@@ -893,7 +1025,9 @@ where
         .with_context(|| format!("Could not create model directory {}", dir.display()))?;
     let total: u64 = files.iter().map(|(_, size)| size).sum();
     let mut completed: u64 = 0;
-    for (name, size) in files {
+    for (remote, size) in files {
+        // A repository subfolder (`onnx/encoder.onnx`) is stored flat.
+        let name = local_file_name(remote);
         let dest = dir.join(name);
         let present_len = dest.metadata().map(|metadata| metadata.len()).unwrap_or(0);
         if dest.is_file() && present_len == *size {
@@ -908,7 +1042,7 @@ where
             fs::remove_file(&dest)
                 .with_context(|| format!("Could not remove {}", dest.display()))?;
         }
-        let url = format!("{base_url}/{revision}/{name}");
+        let url = format!("{base_url}/{revision}/{remote}");
         let mut report = |file_bytes: u64| progress(completed + file_bytes, total);
         download_file_report(&url, name, &dest, Some(&mut report))
             .with_context(|| format!("Downloading {name} from {url} failed"))?;
@@ -918,6 +1052,11 @@ where
         progress(completed, total);
     }
     Ok(())
+}
+
+/// The local file name for a pinned repository path: its last component.
+fn local_file_name(remote: &str) -> &str {
+    remote.rsplit('/').next().unwrap_or(remote)
 }
 
 /// Download the voice-detector model next to the speech model, unless it is
@@ -1080,6 +1219,8 @@ pub(crate) fn download_size(engine: &str) -> u64 {
         "whisper" => WHISPER_FILE_SIZE,
         "fluid" => FLUID_FILES.iter().map(|(_, size)| size).sum(),
         "fluid-pro" => FLUID_PRO_FILES.iter().map(|(_, size)| size).sum(),
+        "persian" => pinned_size(&PERSIAN),
+        "persian-nano" => pinned_size(&PERSIAN_NANO),
         "nemotron" => LIVE_FILES.iter().map(|(_, size)| size).sum(),
         "moonshine" => MOONSHINE_FILES.iter().map(|(_, size, _)| size).sum(),
         _ => 0,

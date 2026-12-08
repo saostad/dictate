@@ -89,6 +89,18 @@ const MODELS: &[Model] = &[
         flag: " --fluid-pro",
     },
     Model {
+        id: "cohere-transcribe-2.0-fa",
+        engine: "persian",
+        label: "Persian 2B (Cohere Transcribe)",
+        flag: " --persian",
+    },
+    Model {
+        id: "cohere-transcribe-2.0-nano-fa",
+        engine: "persian-nano",
+        label: "Persian Nano (Cohere Transcribe)",
+        flag: " --persian-nano",
+    },
+    Model {
         id: "nemotron-streaming-en",
         engine: "nemotron",
         label: "Nemotron Streaming English",
@@ -108,6 +120,8 @@ fn installed(m: &Model) -> bool {
         "whisper" => whisper_model_dir_checked(),
         "fluid" => fluid_model_dir_checked(),
         "fluid-pro" => fluid_pro_model_dir_checked(),
+        "persian" => persian_model_dir_checked(),
+        "persian-nano" => persian_nano_model_dir_checked(),
         "nemotron" => live_model_dir_checked(),
         _ => moonshine_model_dir_checked().and_then(|dir| {
             check_moonshine_runtime()?;
@@ -123,6 +137,8 @@ fn model_dir(m: &Model) -> anyhow::Result<std::path::PathBuf> {
         "whisper" => whisper_model_dir(),
         "fluid" => fluid_model_dir(),
         "fluid-pro" => fluid_pro_model_dir(),
+        "persian" => persian_model_dir(),
+        "persian-nano" => persian_nano_model_dir(),
         "nemotron" => live_model_dir(),
         _ => moonshine_model_dir(),
     }

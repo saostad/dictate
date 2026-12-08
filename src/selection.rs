@@ -34,6 +34,8 @@ pub(crate) enum ModelChoice {
     Nemotron,
     Moonshine,
     FluidPro,
+    Persian,
+    PersianNano,
 }
 impl ModelChoice {
     pub(crate) const fn as_str(self) -> &'static str {
@@ -44,6 +46,8 @@ impl ModelChoice {
             Self::Whisper => "whisper",
             Self::Nemotron => "nemotron",
             Self::Moonshine => "moonshine",
+            Self::Persian => "persian",
+            Self::PersianNano => "persian-nano",
         }
     }
     pub(crate) const fn display_name(self) -> &'static str {
@@ -54,6 +58,8 @@ impl ModelChoice {
             Self::Whisper => SpeechModel::Whisper.display_name(),
             Self::Nemotron => "Nemotron Streaming",
             Self::Moonshine => "Moonshine Tiny Streaming",
+            Self::Persian => SpeechModel::Persian.display_name(),
+            Self::PersianNano => SpeechModel::PersianNano.display_name(),
         }
     }
     pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -64,6 +70,8 @@ impl ModelChoice {
             "whisper" => Some(Self::Whisper),
             "nemotron" => Some(Self::Nemotron),
             "moonshine" => Some(Self::Moonshine),
+            "persian" => Some(Self::Persian),
+            "persian-nano" => Some(Self::PersianNano),
             _ => None,
         }
     }
@@ -73,6 +81,8 @@ impl ModelChoice {
             Self::Fluid => Some(SpeechModel::Fluid),
             Self::FluidPro => Some(SpeechModel::FluidPro),
             Self::Whisper => Some(SpeechModel::Whisper),
+            Self::Persian => Some(SpeechModel::Persian),
+            Self::PersianNano => Some(SpeechModel::PersianNano),
             Self::Nemotron | Self::Moonshine => None,
         }
     }
@@ -134,6 +144,8 @@ impl Selection {
                 SpeechModel::Fluid => ModelChoice::Fluid,
                 SpeechModel::FluidPro => ModelChoice::FluidPro,
                 SpeechModel::Whisper => ModelChoice::Whisper,
+                SpeechModel::Persian => ModelChoice::Persian,
+                SpeechModel::PersianNano => ModelChoice::PersianNano,
             },
         };
         Self { mode, model }
@@ -173,6 +185,8 @@ mod tests {
             ModelChoice::Whisper,
             ModelChoice::Nemotron,
             ModelChoice::Moonshine,
+            ModelChoice::Persian,
+            ModelChoice::PersianNano,
         ] {
             for mode in [
                 DictationMode::Whole,

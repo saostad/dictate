@@ -4,7 +4,7 @@
 //! lines, `key = true|false` and `key = "string"`. Keys are `sounds` and
 //! `notifications` (bool, default true), `mode`
 //! (`"whole"`/`"pauses"`/`"live"`, default `"whole"`), `model`
-//! (`"standard"`/`"fluid"`/`"fluid-pro"`/`"whisper"`/`"nemotron"`/`"moonshine"`), `hotkey`
+//! (`"standard"`/`"fluid"`/`"fluid-pro"`/`"whisper"`/`"persian"`/`"persian-nano"`/`"nemotron"`/`"moonshine"`), `hotkey`
 //! (string, default `Ctrl+Shift+Space`), `microphone` (string, default `""` =
 //! the system default input) and `inference_threads` (`"auto"`, `"1"` or
 //! `"2"`, default `"auto"`) and `unload_after` (`"never"`, `"5"`, `"20"`,
@@ -112,6 +112,10 @@ pub(crate) enum SpeechModel {
     Whisper,
     /// Fluid Speech Pro: multilingual Parakeet TDT.
     FluidPro,
+    /// Cohere Transcribe 2.0 fine-tuned for Persian (Farsi), 2B parameters.
+    Persian,
+    /// Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi), 450M.
+    PersianNano,
 }
 
 impl SpeechModel {
@@ -122,6 +126,8 @@ impl SpeechModel {
             SpeechModel::Fluid => "fluid",
             SpeechModel::FluidPro => "fluid-pro",
             SpeechModel::Whisper => "whisper",
+            SpeechModel::Persian => "persian",
+            SpeechModel::PersianNano => "persian-nano",
         }
     }
 
@@ -132,6 +138,8 @@ impl SpeechModel {
             SpeechModel::Fluid => "Fluid Speech Mini",
             SpeechModel::FluidPro => "Fluid Speech Pro",
             SpeechModel::Whisper => "Whisper Tiny English",
+            SpeechModel::Persian => "Persian 2B (Cohere Transcribe)",
+            SpeechModel::PersianNano => "Persian Nano (Cohere Transcribe)",
         }
     }
 
@@ -142,6 +150,8 @@ impl SpeechModel {
             "fluid" => Some(SpeechModel::Fluid),
             "fluid-pro" => Some(SpeechModel::FluidPro),
             "whisper" => Some(SpeechModel::Whisper),
+            "persian" => Some(SpeechModel::Persian),
+            "persian-nano" => Some(SpeechModel::PersianNano),
             _ => None,
         }
     }
@@ -151,6 +161,8 @@ impl SpeechModel {
             1 => SpeechModel::Fluid,
             2 => SpeechModel::Whisper,
             3 => SpeechModel::FluidPro,
+            4 => SpeechModel::Persian,
+            5 => SpeechModel::PersianNano,
             _ => SpeechModel::Standard,
         }
     }
@@ -525,7 +537,7 @@ pub(crate) fn refresh_selection(file_mode: Mode, file_model: SpeechModel) {
         && ModelChoice::parse(value).is_none()
     {
         eprintln!(
-            "warning: invalid DICTATE_SPEECH_MODEL {value:?}: expected standard, fluid, fluid-pro, whisper, nemotron or moonshine"
+            "warning: invalid DICTATE_SPEECH_MODEL {value:?}: expected standard, fluid, fluid-pro, whisper, persian, persian-nano, nemotron or moonshine"
         );
     }
     let (mode, model) = resolve_selection(
@@ -763,7 +775,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                 })?;
                 chosen_model = Some(ModelChoice::parse(&parsed).ok_or_else(|| {
                     format!(
-                        "config.toml line {line_number}: invalid value for \"model\": expected \"standard\", \"fluid\" or \"whisper\" or \"fluid-pro\" (Whole/Pauses), or \"nemotron\" / \"moonshine\" (Live)"
+                        "config.toml line {line_number}: invalid value for \"model\": expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian\" or \"persian-nano\" (Whole/Pauses), or \"nemotron\" / \"moonshine\" (Live)"
                     )
                 })?);
             }
@@ -771,7 +783,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                 let parsed = parse_string(value).map_err(|problem| {
                     format!("config.toml line {line_number}: invalid batch_model: {problem}")
                 })?;
-                batch_model = Some(SpeechModel::parse(&parsed).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro or whisper"))?);
+                batch_model = Some(SpeechModel::parse(&parsed).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro, whisper, persian or persian-nano"))?);
             }
             "inference_threads" => {
                 let parsed = parse_string(value).map_err(|problem| {
@@ -890,7 +902,7 @@ fn escape(value: &str) -> String {
 fn render(settings: &Settings) -> String {
     let selection = Selection::from_settings(settings);
     let mut text = format!(
-        "# Play a short tone when recording starts and stops.\nsounds = {}\n# Show desktop notifications for errors and empty recordings.\nnotifications = {}\n# Dictation mode: \"whole\" (type once at stop), \"pauses\" (type at pauses), or \"live\" (stream while speaking).\nmode = \"{}\"\n# Speech model for whole/pauses: \"standard\" (Parakeet), \"fluid\", \"fluid-pro\" or \"whisper\". Live: \"nemotron\" or \"moonshine\".\nmodel = \"{}\"\n# Inference threads: \"auto\" (Whisper up to 2, Moonshine single-thread), \"1\" or \"2\" (Moonshine 2 = default threading, not exactly 2). Restart the daemon after changing it.\ninference_threads = \"{}\"\n# Free the speech model's memory after this many idle minutes: \"never\", \"5\", \"20\" (default), \"30\" or \"60\". The next recording reloads it.\nunload_after = \"{}\"\n# Global hotkey: tap to toggle, hold to talk. macOS names: Cmd, Option, Ctrl, Shift (e.g. Cmd+Option+Space); modifier-only shortcuts (at least two modifiers, macOS only, need Input Monitoring; pressing another key cancels).\nhotkey = \"{}\"\n# Microphone: \"\" means the system default input, or a device id (see \"dictate mics\").\nmicrophone = \"{}\"\n",
+        "# Play a short tone when recording starts and stops.\nsounds = {}\n# Show desktop notifications for errors and empty recordings.\nnotifications = {}\n# Dictation mode: \"whole\" (type once at stop), \"pauses\" (type at pauses), or \"live\" (stream while speaking).\nmode = \"{}\"\n# Speech model for whole/pauses: \"standard\" (Parakeet), \"fluid\", \"fluid-pro\", \"whisper\", \"persian\" or \"persian-nano\" (Persian). Live: \"nemotron\" or \"moonshine\".\nmodel = \"{}\"\n# Inference threads: \"auto\" (Whisper up to 2, Moonshine single-thread), \"1\" or \"2\" (Moonshine 2 = default threading, not exactly 2). Restart the daemon after changing it.\ninference_threads = \"{}\"\n# Free the speech model's memory after this many idle minutes: \"never\", \"5\", \"20\" (default), \"30\" or \"60\". The next recording reloads it.\nunload_after = \"{}\"\n# Global hotkey: tap to toggle, hold to talk. macOS names: Cmd, Option, Ctrl, Shift (e.g. Cmd+Option+Space); modifier-only shortcuts (at least two modifiers, macOS only, need Input Monitoring; pressing another key cancels).\nhotkey = \"{}\"\n# Microphone: \"\" means the system default input, or a device id (see \"dictate mics\").\nmicrophone = \"{}\"\n",
         settings.sounds,
         settings.notifications,
         selection.mode.as_str(),
@@ -1088,7 +1100,9 @@ mod tests {
         let err = parse("model = \"large\"\n").unwrap_err();
         assert!(err.contains("line 1"), "unexpected: {err}");
         assert!(
-            err.contains("expected \"standard\", \"fluid\" or \"whisper\""),
+            err.contains(
+                "expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian\" or \"persian-nano\""
+            ),
             "unexpected: {err}"
         );
         let err = parse("model = true\n").unwrap_err();
@@ -1283,6 +1297,8 @@ mod tests {
                 SpeechModel::Fluid,
                 SpeechModel::Whisper,
                 SpeechModel::FluidPro,
+                SpeechModel::Persian,
+                SpeechModel::PersianNano,
             ] {
                 let settings = Settings {
                     mode,

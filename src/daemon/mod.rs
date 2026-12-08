@@ -2735,6 +2735,8 @@ fn switch_needs_download(target: SwitchTarget) -> bool {
         ModelChoice::Whisper => crate::model::whisper_model_dir_checked().is_err(),
         ModelChoice::Nemotron => crate::model::live_model_dir_checked().is_err(),
         ModelChoice::Moonshine => crate::model::check_moonshine_ready().is_err(),
+        ModelChoice::Persian => crate::model::persian_model_dir_checked().is_err(),
+        ModelChoice::PersianNano => crate::model::persian_nano_model_dir_checked().is_err(),
     };
     model_missing
         || (target.mode == DictationMode::Pauses && crate::model::vad_model_path_checked().is_err())
@@ -2820,6 +2822,12 @@ fn download_for_switch(
         ModelChoice::Whisper => {
             crate::model::download_whisper_files_with_progress(&mut on_progress)
         }
+        ModelChoice::Persian => {
+            crate::model::download_persian_files_with_progress(&mut on_progress)
+        }
+        ModelChoice::PersianNano => {
+            crate::model::download_persian_nano_files_with_progress(&mut on_progress)
+        }
         ModelChoice::Parakeet => crate::model::download(),
     };
     match result {
@@ -2882,6 +2890,10 @@ fn load_asr_for_switch(model: crate::config::SpeechModel) -> Result<crate::asr::
         }
         crate::config::SpeechModel::Whisper => crate::model::whisper_model_dir_checked()
             .and_then(|dir| crate::asr::Asr::load_whisper(&dir)),
+        crate::config::SpeechModel::Persian => crate::model::persian_model_dir_checked()
+            .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
+        crate::config::SpeechModel::PersianNano => crate::model::persian_nano_model_dir_checked()
+            .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
     };
     match loaded {
         Ok(asr) => Ok(asr),

@@ -66,6 +66,13 @@ MIT-licensed whisper.cpp above).
 - License: CC BY 4.0. [Upstream license](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/blob/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581/LICENSE) and [notice](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/blob/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581/NOTICE).
 - [Pinned export](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/tree/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581) downloads with `dictate download --fluid-pro`.
 
+### Persian 2B and Persian Nano (Cohere Transcribe 2.0 fine-tunes)
+
+- Attribution: Cohere Transcribe 2.0 and Cohere Transcribe 2.0 Nano by Cohere Labs, fine-tuned for Persian (Farsi) by saostad on `shekar-ai/Neyshekar` and Mozilla Common Voice (both CC0-1.0).
+- License: Apache 2.0.
+- [Pinned 2B export](https://huggingface.co/saostad/cohere-transcribe-2.0-fa/tree/e2d4c78f68be6e4d81eb6953fa9062f65cb1983f/onnx) downloads with `dictate download --persian`.
+- [Pinned Nano export](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/tree/3dba79ea7efefe06941b03109b2b1e4053896d4b/onnx) downloads with `dictate download --persian-nano`.
+
 ### Whisper Tiny English
 
 - File: `ggml-tiny.en-q8_0.bin` (Q8_0 quantization)
