@@ -92,6 +92,44 @@ const PERSIAN_NANO: PinnedModel = PinnedModel {
     ],
 };
 
+/// BuzzASR English (Whisper-large-v3 fine-tune), INT8 ONNX export made by
+/// `scripts/export-buzzasr-onnx.py`.
+const BUZZ_ENGLISH: PinnedModel = PinnedModel {
+    label: "BuzzASR English",
+    dir_name: "buzzasr-english-int8",
+    base_url: "https://huggingface.co/saostad/buzzasr-english-onnx/resolve",
+    revision: "ec7d775e4926a664774932ed97600b870de760ff",
+    download_flag: "--buzz-english",
+    files: &[
+        ("encoder_int8.onnx", 720_404),
+        ("encoder_int8.onnx.data", 765_460_480),
+        ("decoder_int8.onnx", 1_089_733),
+        ("decoder_int8.onnx.data", 874_101_760),
+        ("mel_filters.npy", 103_040),
+        ("dictate.json", 570),
+        ("tokenizer.json", 3_929_478),
+    ],
+};
+
+/// BuzzASR Persian (Whisper-large-v3 fine-tune), INT8 ONNX export made by
+/// `scripts/export-buzzasr-onnx.py`.
+const BUZZ_PERSIAN: PinnedModel = PinnedModel {
+    label: "BuzzASR Persian",
+    dir_name: "buzzasr-persian-int8",
+    base_url: "https://huggingface.co/saostad/buzzasr-persian-onnx/resolve",
+    revision: "3cf173cd8cdfc9aae79da724ba1d08ee3fb1a582",
+    download_flag: "--buzz-persian",
+    files: &[
+        ("encoder_int8.onnx", 720_404),
+        ("encoder_int8.onnx.data", 765_460_480),
+        ("decoder_int8.onnx", 1_089_733),
+        ("decoder_int8.onnx.data", 874_101_760),
+        ("mel_filters.npy", 103_040),
+        ("dictate.json", 570),
+        ("tokenizer.json", 5_132_978),
+    ],
+};
+
 const VAD_URL: &str = "https://github.com/snakers4/silero-vad/raw/1e261b036686cd0017d500ee96acd1c4ba572a9d/src/silero_vad/data/silero_vad.onnx";
 const VAD_DIR_NAME: &str = "silero-vad-v6";
 const VAD_FILE_NAME: &str = "silero_vad.onnx";
@@ -615,6 +653,48 @@ where
     F: FnMut(u64, u64),
 {
     download_pinned(&PERSIAN, progress)
+}
+
+/// The BuzzASR English model directory. Creates nothing.
+pub fn buzz_english_model_dir() -> anyhow::Result<PathBuf> {
+    pinned_dir(&BUZZ_ENGLISH)
+}
+
+/// The BuzzASR English model directory, checked file by file.
+pub fn buzz_english_model_dir_checked() -> anyhow::Result<PathBuf> {
+    pinned_dir_checked(&BUZZ_ENGLISH)
+}
+
+pub fn download_buzz_english() -> anyhow::Result<()> {
+    download_pinned_cli(&BUZZ_ENGLISH)
+}
+
+pub fn download_buzz_english_files_with_progress<F>(progress: F) -> anyhow::Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    download_pinned(&BUZZ_ENGLISH, progress)
+}
+
+/// The BuzzASR Persian model directory. Creates nothing.
+pub fn buzz_persian_model_dir() -> anyhow::Result<PathBuf> {
+    pinned_dir(&BUZZ_PERSIAN)
+}
+
+/// The BuzzASR Persian model directory, checked file by file.
+pub fn buzz_persian_model_dir_checked() -> anyhow::Result<PathBuf> {
+    pinned_dir_checked(&BUZZ_PERSIAN)
+}
+
+pub fn download_buzz_persian() -> anyhow::Result<()> {
+    download_pinned_cli(&BUZZ_PERSIAN)
+}
+
+pub fn download_buzz_persian_files_with_progress<F>(progress: F) -> anyhow::Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    download_pinned(&BUZZ_PERSIAN, progress)
 }
 
 /// The Persian Nano model directory. Creates nothing.
@@ -1221,6 +1301,8 @@ pub(crate) fn download_size(engine: &str) -> u64 {
         "fluid-pro" => FLUID_PRO_FILES.iter().map(|(_, size)| size).sum(),
         "persian" => pinned_size(&PERSIAN),
         "persian-nano" => pinned_size(&PERSIAN_NANO),
+        "buzz-english" => pinned_size(&BUZZ_ENGLISH),
+        "buzz-persian" => pinned_size(&BUZZ_PERSIAN),
         "nemotron" => LIVE_FILES.iter().map(|(_, size)| size).sum(),
         "moonshine" => MOONSHINE_FILES.iter().map(|(_, size, _)| size).sum(),
         _ => 0,

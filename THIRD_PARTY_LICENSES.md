@@ -73,6 +73,13 @@ MIT-licensed whisper.cpp above).
 - [Pinned 2B export](https://huggingface.co/saostad/cohere-transcribe-2.0-fa/tree/e2d4c78f68be6e4d81eb6953fa9062f65cb1983f/onnx) downloads with `dictate download --persian`.
 - [Pinned Nano export](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/tree/3dba79ea7efefe06941b03109b2b1e4053896d4b/onnx) downloads with `dictate download --persian-nano`.
 
+### BuzzASR English and BuzzASR Persian (Whisper-large-v3 fine-tunes)
+
+- Attribution: BuzzASR by Lemn Lab with EleutherAI ([paper](https://arxiv.org/abs/2609.09554)), full fine-tunes of OpenAI Whisper-large-v3 ([BuzzASR/english](https://huggingface.co/BuzzASR/english), [BuzzASR/persian](https://huggingface.co/BuzzASR/persian)). Converted to INT8 ONNX with `scripts/export-buzzasr-onnx.py`.
+- License: MIT (BuzzASR models and Whisper).
+- [Pinned English export](https://huggingface.co/saostad/buzzasr-english-onnx/tree/ec7d775e4926a664774932ed97600b870de760ff) downloads with `dictate download --buzz-english`.
+- [Pinned Persian export](https://huggingface.co/saostad/buzzasr-persian-onnx/tree/3cf173cd8cdfc9aae79da724ba1d08ee3fb1a582) downloads with `dictate download --buzz-persian`.
+
 ### Whisper Tiny English
 
 - File: `ggml-tiny.en-q8_0.bin` (Q8_0 quantization)

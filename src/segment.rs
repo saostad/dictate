@@ -35,7 +35,7 @@ pub(crate) const MAX_SEGMENT_SAMPLES: usize = 240_000;
 /// (93 x 32 ms = 2976 ms).
 const FORCE_SEARCH_FRAMES: usize = 93;
 /// Speech starts at p >= 0.5 ...
-const SPEECH_START_PROB: f32 = 0.5;
+pub(crate) const SPEECH_START_PROB: f32 = 0.5;
 /// ... and ends at p < 0.35 (hysteresis).
 const SPEECH_END_PROB: f32 = 0.35;
 

@@ -263,7 +263,7 @@ pub(crate) const MODE_MENU: [(DictationMode, &str, &str); 3] = [
     ),
     (DictationMode::Live, "dictate-mode-live", "Live"),
 ];
-pub(crate) const MODEL_MENU: [(ModelChoice, &str, &str); 8] = [
+pub(crate) const MODEL_MENU: [(ModelChoice, &str, &str); 10] = [
     (
         ModelChoice::Parakeet,
         "dictate-model-standard",
@@ -303,6 +303,16 @@ pub(crate) const MODEL_MENU: [(ModelChoice, &str, &str); 8] = [
         ModelChoice::PersianNano,
         "dictate-model-persian-nano",
         ModelChoice::PersianNano.display_name(),
+    ),
+    (
+        ModelChoice::BuzzEnglish,
+        "dictate-model-buzz-english",
+        ModelChoice::BuzzEnglish.display_name(),
+    ),
+    (
+        ModelChoice::BuzzPersian,
+        "dictate-model-buzz-persian",
+        ModelChoice::BuzzPersian.display_name(),
     ),
 ];
 pub(crate) const THREADS_MENU: [(InferenceThreads, &str, &str); 3] = [

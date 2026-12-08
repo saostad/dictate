@@ -2833,6 +2833,8 @@ fn switch_needs_download(target: SwitchTarget) -> bool {
         ModelChoice::Moonshine => crate::model::check_moonshine_ready().is_err(),
         ModelChoice::Persian => crate::model::persian_model_dir_checked().is_err(),
         ModelChoice::PersianNano => crate::model::persian_nano_model_dir_checked().is_err(),
+        ModelChoice::BuzzEnglish => crate::model::buzz_english_model_dir_checked().is_err(),
+        ModelChoice::BuzzPersian => crate::model::buzz_persian_model_dir_checked().is_err(),
     };
     model_missing
         || (target.mode == DictationMode::Pauses && crate::model::vad_model_path_checked().is_err())
@@ -2934,6 +2936,12 @@ fn download_for_switch(
         ModelChoice::PersianNano => {
             crate::model::download_persian_nano_files_with_progress(&mut on_progress)
         }
+        ModelChoice::BuzzEnglish => {
+            crate::model::download_buzz_english_files_with_progress(&mut on_progress)
+        }
+        ModelChoice::BuzzPersian => {
+            crate::model::download_buzz_persian_files_with_progress(&mut on_progress)
+        }
         ModelChoice::Parakeet => crate::model::download(),
     };
     match result {
@@ -3000,6 +3008,10 @@ fn load_asr_for_switch(model: crate::config::SpeechModel) -> Result<crate::asr::
             .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
         crate::config::SpeechModel::PersianNano => crate::model::persian_nano_model_dir_checked()
             .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
+        crate::config::SpeechModel::BuzzEnglish => crate::model::buzz_english_model_dir_checked()
+            .and_then(|dir| crate::asr::Asr::load_buzz(&dir)),
+        crate::config::SpeechModel::BuzzPersian => crate::model::buzz_persian_model_dir_checked()
+            .and_then(|dir| crate::asr::Asr::load_buzz(&dir)),
     };
     match loaded {
         Ok(asr) => Ok(asr),

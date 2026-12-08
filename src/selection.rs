@@ -36,6 +36,8 @@ pub(crate) enum ModelChoice {
     FluidPro,
     Persian,
     PersianNano,
+    BuzzEnglish,
+    BuzzPersian,
 }
 impl ModelChoice {
     pub(crate) const fn as_str(self) -> &'static str {
@@ -48,6 +50,8 @@ impl ModelChoice {
             Self::Moonshine => "moonshine",
             Self::Persian => "persian",
             Self::PersianNano => "persian-nano",
+            Self::BuzzEnglish => "buzz-english",
+            Self::BuzzPersian => "buzz-persian",
         }
     }
     pub(crate) const fn display_name(self) -> &'static str {
@@ -60,6 +64,8 @@ impl ModelChoice {
             Self::Moonshine => "Moonshine Tiny Streaming",
             Self::Persian => SpeechModel::Persian.display_name(),
             Self::PersianNano => SpeechModel::PersianNano.display_name(),
+            Self::BuzzEnglish => SpeechModel::BuzzEnglish.display_name(),
+            Self::BuzzPersian => SpeechModel::BuzzPersian.display_name(),
         }
     }
     pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -72,6 +78,8 @@ impl ModelChoice {
             "moonshine" => Some(Self::Moonshine),
             "persian" => Some(Self::Persian),
             "persian-nano" => Some(Self::PersianNano),
+            "buzz-english" => Some(Self::BuzzEnglish),
+            "buzz-persian" => Some(Self::BuzzPersian),
             _ => None,
         }
     }
@@ -83,6 +91,8 @@ impl ModelChoice {
             Self::Whisper => Some(SpeechModel::Whisper),
             Self::Persian => Some(SpeechModel::Persian),
             Self::PersianNano => Some(SpeechModel::PersianNano),
+            Self::BuzzEnglish => Some(SpeechModel::BuzzEnglish),
+            Self::BuzzPersian => Some(SpeechModel::BuzzPersian),
             Self::Nemotron | Self::Moonshine => None,
         }
     }
@@ -146,6 +156,8 @@ impl Selection {
                 SpeechModel::Whisper => ModelChoice::Whisper,
                 SpeechModel::Persian => ModelChoice::Persian,
                 SpeechModel::PersianNano => ModelChoice::PersianNano,
+                SpeechModel::BuzzEnglish => ModelChoice::BuzzEnglish,
+                SpeechModel::BuzzPersian => ModelChoice::BuzzPersian,
             },
         };
         Self { mode, model }
@@ -187,6 +199,8 @@ mod tests {
             ModelChoice::Moonshine,
             ModelChoice::Persian,
             ModelChoice::PersianNano,
+            ModelChoice::BuzzEnglish,
+            ModelChoice::BuzzPersian,
         ] {
             for mode in [
                 DictationMode::Whole,

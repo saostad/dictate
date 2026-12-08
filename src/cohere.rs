@@ -344,15 +344,32 @@ impl CohereModel {
 /// within the last `overlap_chunk_second` of each chunk (the reference
 /// `CohereAsrFeatureExtractor` split).
 pub(crate) fn split_points(samples: &[f32], meta: &Meta) -> Vec<(usize, usize)> {
-    let rate = meta.sampling_rate as f64;
+    split_at_quiet_points(
+        samples,
+        meta.sampling_rate,
+        meta.max_audio_clip_s,
+        meta.overlap_chunk_second,
+        meta.min_energy_window_samples,
+    )
+}
+
+/// The chunking behind [`split_points`], shared with BuzzASR (which needs
+/// pieces of at most 30 s): ranges never exceed `max_audio_clip_s`.
+pub(crate) fn split_at_quiet_points(
+    samples: &[f32],
+    sampling_rate: usize,
+    max_audio_clip_s: f64,
+    overlap_chunk_second: f64,
+    window: usize,
+) -> Vec<(usize, usize)> {
+    let rate = sampling_rate as f64;
     let total = samples.len();
-    let fast_path = ((meta.max_audio_clip_s - meta.overlap_chunk_second).max(0.0) * rate) as usize;
+    let fast_path = ((max_audio_clip_s - overlap_chunk_second).max(0.0) * rate) as usize;
     if total <= fast_path {
         return vec![(0, total)];
     }
-    let chunk = ((meta.max_audio_clip_s * rate).round() as usize).max(1);
-    let context = ((meta.overlap_chunk_second * rate).round() as usize).max(1);
-    let window = meta.min_energy_window_samples;
+    let chunk = ((max_audio_clip_s * rate).round() as usize).max(1);
+    let context = ((overlap_chunk_second * rate).round() as usize).max(1);
     let mut ranges = Vec::new();
     let mut start = 0;
     while start < total {
@@ -400,7 +417,7 @@ fn quietest(samples: &[f32], start: usize, end: usize, window: usize) -> usize {
 }
 
 /// Index of the largest value (first on ties).
-fn argmax(values: &[f32]) -> usize {
+pub(crate) fn argmax(values: &[f32]) -> usize {
     let mut best = 0;
     let mut best_value = f32::NEG_INFINITY;
     for (index, value) in values.iter().enumerate() {

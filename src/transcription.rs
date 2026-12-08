@@ -27,7 +27,7 @@ impl<'a> Options<'a> {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fluid" | "--fluid-pro" | "--whisper" | "--live" | "--moonshine"
-                | "--persian" | "--persian-nano" => {
+                | "--persian" | "--persian-nano" | "--buzz-english" | "--buzz-persian" => {
                     if options.engine.replace(arg.as_str()).is_some() {
                         return Err(bad());
                     }
@@ -187,6 +187,14 @@ impl Engine {
             ),
             "persian-nano" => Self::Batch(
                 asr::Asr::load_cohere(&model::persian_nano_model_dir_checked()?)?,
+                false,
+            ),
+            "buzz-english" => Self::Batch(
+                asr::Asr::load_buzz(&model::buzz_english_model_dir_checked()?)?,
+                false,
+            ),
+            "buzz-persian" => Self::Batch(
+                asr::Asr::load_buzz(&model::buzz_persian_model_dir_checked()?)?,
                 false,
             ),
             _ => Self::Batch(asr::Asr::load(&model::model_dir_checked()?)?, true),

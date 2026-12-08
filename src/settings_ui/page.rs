@@ -47,7 +47,7 @@ pub(crate) const MODE_OPTIONS: [(Mode, &str, &str); 3] = [
 ];
 
 /// All speech models offered on the page, with a radio label and choice guidance.
-pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 8] = [
+pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
     (
         SpeechModel::Parakeet,
         SpeechModel::Parakeet.display_name(),
@@ -87,6 +87,16 @@ pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 8] = [
         SpeechModel::PersianNano,
         SpeechModel::PersianNano.display_name(),
         "Faster, lighter Persian (Farsi) dictation with slightly lower accuracy.",
+    ),
+    (
+        SpeechModel::BuzzEnglish,
+        SpeechModel::BuzzEnglish.display_name(),
+        "Whisper-large-v3 tuned for English; often lowercase without punctuation, large download and slow on CPUs.",
+    ),
+    (
+        SpeechModel::BuzzPersian,
+        SpeechModel::BuzzPersian.display_name(),
+        "Whisper-large-v3 tuned for Persian (Farsi); most accurate in our Persian check, but no punctuation and slow on CPUs.",
     ),
 ];
 
@@ -1333,6 +1343,8 @@ mod tests {
                 SpeechModel::FluidPro,
                 SpeechModel::Persian,
                 SpeechModel::PersianNano,
+                SpeechModel::BuzzEnglish,
+                SpeechModel::BuzzPersian,
             ]
         );
         assert_eq!(SPEECH_MODEL_OPTIONS[0].1, "Parakeet TDT 0.6B v2");

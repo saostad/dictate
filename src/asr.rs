@@ -16,6 +16,8 @@ enum Engine {
     Fluid(crate::fluid::FluidModel),
     Whisper(crate::whisper::Whisper),
     Cohere(crate::cohere::CohereModel),
+    // Boxed: the model with its voice detector dwarfs the other variants.
+    Buzz(Box<crate::buzz::BuzzModel>),
 }
 
 pub struct Asr {
@@ -477,6 +479,27 @@ impl Asr {
         })
     }
 
+    /// Load a BuzzASR model (English or Persian) from `dir`.
+    pub fn load_buzz(dir: &Path) -> anyhow::Result<Self> {
+        Self::load_buzz_with_threads(dir, intra_threads())
+    }
+
+    /// Load a BuzzASR model with an explicit thread count (the benchmark
+    /// measures 1/2 threads through this constructor).
+    pub(crate) fn load_buzz_with_threads(dir: &Path, threads: usize) -> anyhow::Result<Self> {
+        let model = crate::buzz::BuzzModel::load_with_threads(dir, threads).with_context(|| {
+            format!(
+                "Loading the BuzzASR speech model from {} failed. If this keeps happening, delete that folder and download it again",
+                dir.display()
+            )
+        })?;
+        eprintln!("using {threads} threads");
+        Ok(Self {
+            engine: Engine::Buzz(Box::new(model)),
+            cpu_fallback: None,
+        })
+    }
+
     /// Load the speech model selected in the settings (`model = "standard"`,
     /// `"fluid"` or `"whisper"`, with `DICTATE_SPEECH_MODEL` winning).
     pub fn load_configured() -> anyhow::Result<Self> {
@@ -488,6 +511,12 @@ impl Asr {
             SpeechModel::Persian => Self::load_cohere(&crate::model::persian_model_dir_checked()?),
             SpeechModel::PersianNano => {
                 Self::load_cohere(&crate::model::persian_nano_model_dir_checked()?)
+            }
+            SpeechModel::BuzzEnglish => {
+                Self::load_buzz(&crate::model::buzz_english_model_dir_checked()?)
+            }
+            SpeechModel::BuzzPersian => {
+                Self::load_buzz(&crate::model::buzz_persian_model_dir_checked()?)
             }
         }
     }
@@ -503,6 +532,9 @@ impl Asr {
                 .map(|text| text.trim().to_string()),
             Engine::Whisper(model) => model.transcribe(samples),
             Engine::Cohere(model) => model
+                .transcribe(samples)
+                .map(|text| text.trim().to_string()),
+            Engine::Buzz(model) => model
                 .transcribe(samples)
                 .map(|text| text.trim().to_string()),
         };
@@ -535,6 +567,9 @@ impl Asr {
             }
             Engine::Cohere(_) => {
                 anyhow::bail!("The Persian speech models do not expose word timestamps")
+            }
+            Engine::Buzz(_) => {
+                anyhow::bail!("The BuzzASR speech models do not expose word timestamps")
             }
         };
         match result {
@@ -581,7 +616,7 @@ impl Asr {
         if let Engine::Whisper(model) = &mut self.engine {
             return model.transcribe_pieces(context, segment, start.in_known_silence());
         }
-        if let Engine::Cohere(_) = &self.engine {
+        if let Engine::Cohere(_) | Engine::Buzz(_) = &self.engine {
             // No word timestamps to trim a context decode at the boundary, so
             // the segment is decoded alone and joined as disjoint text.
             let text = self.transcribe(segment)?;

@@ -8,6 +8,7 @@
 | `fluid` | Fluid Speech Mini int8 | `Asr::transcribe` / segment decode |
 | `fluid-pro` | Fluid Speech Pro INT8 ONNX | `Asr::transcribe` / segment decode |
 | `persian`, `persian-nano` | Cohere Transcribe 2.0 Persian 2B / Nano INT8 ONNX | `Asr::transcribe` / segment decode (Persian audio only; the English corpus does not measure them) |
+| `buzz-english`, `buzz-persian` | BuzzASR (Whisper-large-v3 fine-tunes) INT8 ONNX | `Asr::transcribe` / segment decode (`buzz-persian` needs Persian audio; the English corpus does not measure it) |
 | `whisper` | Whisper Tiny English Q8_0 (whisper.cpp) | `Asr::transcribe` / segment decode |
 | `live` | Nemotron streaming en 0.6B int8 | `Live::reset` + `transcribe_chunk` + 3 zero flushes |
 | `moonshine` | Moonshine Tiny Streaming (native C) | `Moonshine::Session` feed/finish/cancel |
@@ -96,7 +97,7 @@ The `args` value is the remaining argument iterator after the command name.
 `benchmark::run` takes `impl Iterator<Item = String>`. `dictate help` lists:
 
 ```text
-dictate benchmark --engine <standard|fluid|fluid-pro|whisper|persian|persian-nano|live|moonshine> [options]
+dictate benchmark --engine <standard|fluid|fluid-pro|whisper|persian|persian-nano|buzz-english|buzz-persian|live|moonshine> [options]
 ```
 
 Then build:
@@ -184,7 +185,7 @@ The default matrix is 14 processes:
 
 Thread semantics:
 
-- `standard`, `fluid`, `fluid-pro`, `persian`, `persian-nano`, `live`: native ONNX Runtime intra-op threads passed
+- `standard`, `fluid`, `fluid-pro`, `persian`, `persian-nano`, `buzz-english`, `buzz-persian`, `live`: native ONNX Runtime intra-op threads passed
   through the real constructor. `default` is `asr::intra_threads()` (available
   parallelism clamped to 1..=16).
 - `whisper`: `whisper.cpp` `n_threads`. `default` is

@@ -50,14 +50,14 @@ const LONG_JFK_REPEATS: usize = 4;
 const LONG_JFK_GAP_SAMPLES: usize = SAMPLE_RATE as usize / 4; // 0.25 s
 
 pub(crate) const USAGE: &str = "\
-Usage: dictate benchmark --engine <standard|fluid|fluid-pro|whisper|persian|persian-nano|live|moonshine> [options]
+Usage: dictate benchmark --engine <standard|fluid|fluid-pro|whisper|persian|persian-nano|buzz-english|buzz-persian|live|moonshine> [options]
 
 One process measures one engine and one thread setting, loading the model once.
 JSON goes to stdout; progress and diagnostics go to stderr.
 
 Options:
   --engine <name>       standard, fluid, fluid-pro, whisper, persian, persian-nano,
-                        live, or moonshine (required)
+                        buzz-english, buzz-persian, live, or moonshine (required)
   --threads <setting>   default or 1..=64; moonshine also accepts runtime-default.
                         Moonshine has no exact multi-thread API.
   --corpus <manifest>   portable corpus manifest (default tests/fixtures/benchmark-corpus.json)
@@ -80,6 +80,8 @@ enum Engine {
     FluidPro,
     Persian,
     PersianNano,
+    BuzzEnglish,
+    BuzzPersian,
     Whisper,
     Live,
     Moonshine,
@@ -93,6 +95,8 @@ impl Engine {
             "fluid-pro" => Some(Self::FluidPro),
             "persian" => Some(Self::Persian),
             "persian-nano" => Some(Self::PersianNano),
+            "buzz-english" => Some(Self::BuzzEnglish),
+            "buzz-persian" => Some(Self::BuzzPersian),
             "whisper" => Some(Self::Whisper),
             "live" => Some(Self::Live),
             "moonshine" => Some(Self::Moonshine),
@@ -107,6 +111,8 @@ impl Engine {
             Self::FluidPro => "fluid-pro",
             Self::Persian => "persian",
             Self::PersianNano => "persian-nano",
+            Self::BuzzEnglish => "buzz-english",
+            Self::BuzzPersian => "buzz-persian",
             Self::Whisper => "whisper",
             Self::Live => "live",
             Self::Moonshine => "moonshine",
@@ -120,6 +126,8 @@ impl Engine {
             Self::FluidPro => "Fluid Speech Pro int8",
             Self::Persian => "Cohere Transcribe 2.0 Persian 2B int8",
             Self::PersianNano => "Cohere Transcribe 2.0 Persian Nano int8",
+            Self::BuzzEnglish => "BuzzASR English (Whisper-large-v3) int8",
+            Self::BuzzPersian => "BuzzASR Persian (Whisper-large-v3) int8",
             Self::Whisper => "Whisper Tiny English Q8_0 (whisper.cpp)",
             Self::Live => "Nemotron streaming en 0.6B int8",
             Self::Moonshine => "Moonshine Tiny Streaming (native C)",
@@ -302,7 +310,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Options> {
     }
 
     let engine = engine.context(
-        "missing --engine; choose standard, fluid, fluid-pro, whisper, persian, persian-nano, live or moonshine",
+        "missing --engine; choose standard, fluid, fluid-pro, whisper, persian, persian-nano, buzz-english, buzz-persian, live or moonshine",
     )?;
     if quick {
         runs = 1;
@@ -380,6 +388,8 @@ fn resolve_threads(engine: Engine, choice: ThreadChoice) -> anyhow::Result<Threa
         | Engine::FluidPro
         | Engine::Persian
         | Engine::PersianNano
+        | Engine::BuzzEnglish
+        | Engine::BuzzPersian
         | Engine::Live => {
             let effective = match choice {
                 ThreadChoice::Default => asr::intra_threads(),
@@ -459,6 +469,8 @@ fn execute(options: &Options) -> anyhow::Result<Value> {
         | Engine::FluidPro
         | Engine::Persian
         | Engine::PersianNano
+        | Engine::BuzzEnglish
+        | Engine::BuzzPersian
         | Engine::Whisper => benchmark_asr(options, &threads, &preloaded),
         Engine::Live => benchmark_live(options, &threads, &preloaded),
         Engine::Moonshine => benchmark_moonshine(options, &threads, &preloaded),
@@ -822,6 +834,8 @@ fn engine_dirs(engine: Engine) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
         Engine::FluidPro => model::fluid_pro_model_dir_checked()?,
         Engine::Persian => model::persian_model_dir_checked()?,
         Engine::PersianNano => model::persian_nano_model_dir_checked()?,
+        Engine::BuzzEnglish => model::buzz_english_model_dir_checked()?,
+        Engine::BuzzPersian => model::buzz_persian_model_dir_checked()?,
         Engine::Whisper => model::whisper_model_dir_checked()?,
         Engine::Live => model::live_model_dir_checked()?,
         Engine::Moonshine => {
@@ -991,6 +1005,9 @@ fn benchmark_asr(
         Engine::FluidPro => Asr::load_with_threads(&dir, threads.effective.unwrap_or(1))?,
         Engine::Persian | Engine::PersianNano => {
             Asr::load_cohere_with_threads(&dir, threads.effective.unwrap_or(1))?
+        }
+        Engine::BuzzEnglish | Engine::BuzzPersian => {
+            Asr::load_buzz_with_threads(&dir, threads.effective.unwrap_or(1))?
         }
         Engine::Whisper => Asr::load_whisper_with_threads(&dir, threads.effective.unwrap_or(1))?,
         _ => unreachable!("benchmark_asr only handles Whole/Pauses engines"),
