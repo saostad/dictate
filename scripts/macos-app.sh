@@ -120,4 +120,33 @@ while pgrep -f "$dest/Contents/MacOS/dictate" >/dev/null 2>&1; do sleep 0.2; don
 rm -rf "$dest"
 cp -R "$app" "$dest"
 echo "Installed $dest"
-echo "Start it with: open \"$dest\""
+
+# With start-at-login on, restart the app through its LaunchAgent. launchd
+# caches the code signature it last launched, so the first spawn after a
+# rebuild fails with "Launch Constraint Violation" (OS_REASON_CODESIGNING)
+# and refreshes the cache; the retry then starts. Without this, the next
+# login (a single spawn attempt) would fail silently. Launching through
+# launchd also keeps the app independent of the terminal that ran this
+# script, which may kill what it started when it exits.
+label="com.saostad.dictate"
+domain="gui/$(id -u)"
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+    started=0
+    for attempt in 1 2 3; do
+        launchctl kickstart "$domain/$label" 2>/dev/null || true
+        sleep 2
+        if launchctl print "$domain/$label" | grep -q "state = running"; then
+            started=1
+            break
+        fi
+        echo "Start attempt $attempt failed ($(launchctl print "$domain/$label" | sed -n 's/.*last exit reason = //p' | head -n 1)); retrying" >&2
+    done
+    if [ "$started" = 1 ]; then
+        echo "Started Dictate through its login item ($label)"
+    else
+        echo "error: could not start Dictate through launchd ($label); see: launchctl print $domain/$label" >&2
+        exit 1
+    fi
+else
+    echo "Start it with: open \"$dest\""
+fi

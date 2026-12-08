@@ -87,7 +87,10 @@ open /Applications/Dictate.app
 The script signs the app with a self-signed certificate it creates in its own
 keychain (`dictate-signing.keychain-db`), so no Apple Developer account is
 needed and macOS keeps the permissions across rebuilds. Add Dictate under
-System Settings → General → Login Items to start it at login.
+System Settings → General → Login Items to start it at login. With
+start-at-login on (`dictate autostart on`), the script restarts the new build
+through that login item, so launchd owns it rather than the terminal that ran
+the script.
 
 ### Windows notes
 
