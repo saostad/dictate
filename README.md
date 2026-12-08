@@ -14,53 +14,38 @@ audio and text are not sent to a remote inference service.
 
 ## Install
 
-On Linux or macOS, the install script fetches the latest release, checks its
-SHA256 and links `dictate` into `~/.local/bin`:
+Releases ship a Windows installer only. On Linux and macOS, build from
+source (see [Build](#build)).
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/saostad/dictate/main/install.sh | sh
-```
-
-Then run `dictate download` and `dictate daemon` (steps 2 and 3 below).
-
-Or download the archive for your OS from
-[the latest release](https://github.com/saostad/dictate/releases/latest):
-
-| OS | CPU | File |
-|---|---|---|
-| Linux | x86_64 | `dictate-linux-x86_64.tar.gz` (includes ONNX Runtime; Parakeet/Fluid/Nemotron need AVX2, see [CPUs without AVX2](#cpus-without-avx2--system-onnx-runtime)) |
-| Linux | aarch64 | `dictate-linux-aarch64.tar.gz` |
-| macOS | Apple Silicon | `dictate-macos-aarch64.tar.gz` |
-| Windows | x86_64 | `dictate-windows-x86_64-setup.exe` (installer) |
-
-The macOS release targets Apple Silicon; there is no Intel macOS archive in
-the release build matrix.
-
-The Linux binaries need glibc 2.39+ (Ubuntu 24.04+, Fedora 40+, Arch).
+| OS | How |
+|---|---|
+| Windows x86_64 | `dictate-windows-x86_64-setup.exe` from [the latest release](https://github.com/saostad/dictate/releases/latest) |
+| Linux | `cargo build --release`, then link `target/release/dictate` into `~/.local/bin` |
+| macOS (Apple Silicon) | `scripts/macos-app.sh` builds and installs `Dictate.app` (see [macOS notes](#macos-notes)) |
 
 On Windows, run the installer. It downloads the speech model (~660 MB),
 adds Dictate to the Start menu, optionally starts it when you sign in, and
 starts it in the system tray. Uninstall it from Settings → Apps.
 
-On Linux and macOS:
+On Linux and macOS (terminal use):
 
-1. Unpack the archive:
+1. Build and link the binary:
 
    ```sh
-   tar -xzf dictate-linux-x86_64.tar.gz
-   cd dictate-linux-x86_64
+   cargo build --release
+   ln -sf "$PWD/target/release/dictate" ~/.local/bin/dictate
    ```
 
 2. Download the speech model (~660 MB):
 
    ```sh
-   ./dictate download
+   dictate download
    ```
 
 3. Start the daemon (it keeps the model loaded):
 
    ```sh
-   ./dictate daemon
+   dictate daemon
    ```
 
    Then dictate — see [Use it](#use-it) and
@@ -70,13 +55,13 @@ On Linux and macOS:
    one of these pairs of commands:
 
    ```sh
-   ./dictate download --whisper     # about 42 MB, Whole/Pauses
-   DICTATE_SPEECH_MODEL=whisper ./dictate daemon
+   dictate download --whisper     # about 42 MB, Whole/Pauses
+   DICTATE_SPEECH_MODEL=whisper dictate daemon
    ```
 
    ```sh
-   ./dictate download --moonshine   # about 62 MB, Linux x86_64/arm64 only
-   DICTATE_MODE=live DICTATE_SPEECH_MODEL=moonshine ./dictate daemon
+   dictate download --moonshine   # about 62 MB, Linux x86_64/arm64 only
+   DICTATE_MODE=live DICTATE_SPEECH_MODEL=moonshine dictate daemon
    ```
 
    Run only one daemon at a time. The environment variable selects the small
@@ -88,20 +73,11 @@ The Windows installer downloads only the default speech model. Run
 
 ### macOS notes
 
-The binary is not notarized by Apple, so after a browser download macOS
-refuses to run it (or kills it silently). The install script avoids this
-(curl downloads aren't quarantined). If you downloaded the archive in a
-browser, remove the quarantine flag from the unpacked folder:
-
-```sh
-xattr -dr com.apple.quarantine ./dictate-macos-aarch64
-```
-
 Grant Microphone and Accessibility to the terminal (or app) that runs
 `dictate daemon` (System Settings → Privacy & Security).
 
 To run dictate as a regular menu bar app instead (its own "Dictate" entries
-in Privacy & Security, no terminal), build it from source:
+in Privacy & Security, no terminal):
 
 ```sh
 scripts/macos-app.sh   # builds Dictate.app and installs it to /Applications
@@ -128,9 +104,9 @@ bind the default **Ctrl+Shift+Space**, or choose a preset. Other desktops
 confirm the binding in their shortcut dialog. Manual compositor bindings
 remain available; see [Use it](#use-it).
 
-The Linux x86_64 release includes ONNX Runtime, so a separate install is not
-needed. Its Parakeet, Fluid, and Nemotron paths require an AVX2-capable CPU.
-Whisper has a separate CPU baseline; see
+The default build bundles ONNX Runtime, so a separate install is not
+needed. Its Parakeet, Fluid, Persian, and Nemotron paths require an
+AVX2-capable CPU. Whisper has a separate CPU baseline; see
 [CPUs without AVX2](#cpus-without-avx2--system-onnx-runtime).
 
 ## Build

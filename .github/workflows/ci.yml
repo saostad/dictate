@@ -1,8 +1,9 @@
 name: ci
 
-# Every push builds and tests each platform's release binary once. On main, that
-# binary is built with the next version (scripts/next-version.sh), and when every
-# job passes it is tagged, pushed, and published as the release.
+# Every push checks and builds the Windows release once. On main, that binary is
+# built with the next version (scripts/next-version.sh), and when every job passes
+# it is tagged, pushed, and published as the release. Releases ship only the
+# Windows installer; Linux and macOS build from source (see README).
 on:
   push:
   pull_request:
@@ -56,30 +57,21 @@ jobs:
           echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
 
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev pkg-config libvulkan-dev glslc libclang-dev
-      - name: Install the Vulkan SDK (Windows)
+      - name: Install the Vulkan SDK
         # whisper-rs's vulkan feature needs VULKAN_SDK (headers, glslc,
         # vulkan-1.lib) at build time; the runtime DLL lets smoke tests start.
-        if: runner.os == 'Windows'
         uses: jakoch/install-vulkan-sdk-action@v1.7.0
         with:
           vulkan_version: 1.4.363.0
           install_runtime: true
           cache: true
           stripdown: true
-      - name: Use a short target directory (Windows)
+      - name: Use a short target directory
         # The Vulkan shader generator's nested CMake build exceeds MSBuild's
         # 260-character path limit under D:\a\dictate\dictate\target.
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force C:\t | Out-Null
@@ -93,48 +85,19 @@ jobs:
           # .cargo/config.toml change, so a cached whisper.cpp would keep the
           # old CPU features. Hashing the file into the key forces a fresh build.
           key: native-${{ hashFiles('.cargo/config.toml') }}
-      - name: Use whisper-rs-sys's bundled bindings (macOS)
-        # The checked-in bindings were generated on 64-bit Linux without
-        # Vulkan. Windows (MSVC ABI: c_long is 4 bytes) and Linux (the Vulkan
-        # build needs the ggml-vulkan declarations) generate their own with
-        # bindgen and libclang; only macOS uses the bundled file.
-        if: runner.os == 'macOS'
-        shell: bash
-        run: echo "WHISPER_DONT_GENERATE_BINDINGS=1" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
-      - name: Lint and test with system ONNX Runtime (Ubuntu only)
-        if: runner.os == 'Linux'
-        run: cargo clippy --all-targets --no-default-features --features system-ort -- -D warnings && cargo test --no-default-features --features system-ort
 
   build:
     needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - asset: dictate-linux-x86_64
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            flags: --no-default-features --features system-ort
-          - asset: dictate-linux-aarch64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            flags: ""
-          - asset: dictate-macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            flags: ""
-          - asset: dictate-windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            flags: ""
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     env:
+      ASSET: dictate-windows-x86_64
+      TARGET: x86_64-pc-windows-msvc
       DICTATE_MODEL_DIR: ${{ github.workspace }}/.model
     steps:
       - uses: actions/checkout@v7
@@ -143,40 +106,35 @@ jobs:
       - name: Set the release version
         shell: bash
         run: sh scripts/set-version.sh "${{ needs.version.outputs.version }}"
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev pkg-config libvulkan-dev glslc libclang-dev
-      - name: Install the Vulkan SDK (Windows)
+      - name: Install the Vulkan SDK
         # whisper-rs's vulkan feature needs VULKAN_SDK (headers, glslc,
         # vulkan-1.lib) at build time; the runtime DLL lets smoke tests start.
-        if: runner.os == 'Windows'
         uses: jakoch/install-vulkan-sdk-action@v1.7.0
         with:
           vulkan_version: 1.4.363.0
           install_runtime: true
           cache: true
           stripdown: true
-      - name: Use a short target directory (Windows)
+      - name: Use a short target directory
         # The Vulkan shader generator's nested CMake build exceeds MSBuild's
         # 260-character path limit under D:\a\dictate\dictate\target, even in
-        # C:\t once --target adds its triple directory. So Windows builds for
-        # the host (which is the matrix target) into C:\t, and a junction keeps
+        # C:\t once --target adds its triple directory. So the build is for the
+        # host (which is the release target) into C:\t, and a junction keeps
         # target\x86_64-pc-windows-msvc\release valid for the later steps and
         # packaging\windows\dictate.iss.
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force C:\t, target | Out-Null
-          New-Item -ItemType Junction -Path "target\${{ matrix.target }}" -Target C:\t | Out-Null
+          New-Item -ItemType Junction -Path "target\$env:TARGET" -Target C:\t | Out-Null
           "CARGO_TARGET_DIR=C:\t" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@v2
         with:
           # See the check job: a stale cached whisper.cpp shipped BMI2 in
           # v0.12.0 and crashed Sandy Bridge CPUs with SIGILL.
-          key: release-${{ matrix.asset }}-${{ hashFiles('.cargo/config.toml') }}
+          key: release-${{ env.ASSET }}-${{ hashFiles('.cargo/config.toml') }}
       - uses: actions/cache@v6
         with:
           path: .model
@@ -193,69 +151,18 @@ jobs:
         with:
           path: whisper-tiny-en
           key: whisper-tiny-en-q8_0-5bc2b3860aa151a4
-      - uses: actions/cache@v6
-        if: runner.os == 'Linux'
-        with:
-          path: |
-            moonshine-tiny-streaming-en
-            moonshine-runtime-0.1.5
-          key: moonshine-tiny-streaming-en-v0.1.5-quantized-26-08-21-${{ matrix.asset }}
-      - name: Download ONNX Runtime (Linux x86_64)
-        if: matrix.asset == 'dictate-linux-x86_64'
-        run: |
-          set -eu
-          # Microsoft's official NuGet package. The GitHub release tarball
-          # went away when microsoft/onnxruntime was removed from GitHub
-          # (2026-11-18); the package carries the same CPU build.
-          URL="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg"
-          EXPECTED="7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b"
-          curl -fsSL -o /tmp/ort.nupkg "$URL"
-          ACTUAL="$(shasum -a 256 /tmp/ort.nupkg | awk '{print $1}')"
-          if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "SHA256 mismatch for $URL: expected $EXPECTED, got $ACTUAL"
-            exit 1
-          fi
-          mkdir -p /tmp/ort
-          unzip -q /tmp/ort.nupkg runtimes/linux-x64/native/libonnxruntime.so LICENSE -d /tmp/ort
-      - name: Use whisper-rs-sys's bundled bindings (macOS)
-        # The checked-in bindings were generated on 64-bit Linux without
-        # Vulkan. Windows (MSVC ABI: c_long is 4 bytes) and Linux (the Vulkan
-        # build needs the ggml-vulkan declarations) generate their own with
-        # bindgen and libclang; only macOS uses the bundled file.
-        if: runner.os == 'macOS'
-        shell: bash
-        run: echo "WHISPER_DONT_GENERATE_BINDINGS=1" >> "$GITHUB_ENV"
       - name: Build
         shell: bash
         run: |
           set -eu
-          # Windows builds for the host (= matrix target); see the short target directory step.
-          if [ "$RUNNER_OS" = Windows ]; then
-            HOST="$(rustc -vV | sed -n 's/^host: //p')"
-            if [ "$HOST" != "${{ matrix.target }}" ]; then
-              echo "Windows builds for the host, but host $HOST is not ${{ matrix.target }}"
-              exit 1
-            fi
-            cargo build --release --locked ${{ matrix.flags }}
-          else
-            cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.flags }}
+          # Builds for the host (= release target); see the short target directory step.
+          HOST="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$HOST" != "$TARGET" ]; then
+            echo "The build is for the host, but host $HOST is not $TARGET"
+            exit 1
           fi
-      - name: Check whisper.cpp stays on the x86_64 baseline
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: sh scripts/check-baseline-isa.sh "target/${{ matrix.target }}/release"
-      - name: Bundle the Vulkan loader (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -eu
-          sh scripts/build-vulkan-loader.sh "target/${{ matrix.target }}/release"
-          # The loader must not raise the Ubuntu 24.04 release's glibc floor.
-          readelf --version-info target/${{ matrix.target }}/release/libvulkan.so.1 > vulkan-symbols.txt
-          FLOOR="$(grep -oE 'GLIBC_[0-9.]+' vulkan-symbols.txt | sort -Vu | tail -1)"
-          [ -n "$FLOOR" ] || { echo "Could not determine Vulkan loader glibc requirement"; exit 1; }
-          echo "Vulkan loader requires at most $FLOOR"
-          test "$(printf '%s\n' "$FLOOR" GLIBC_2.39 | sort -V | tail -1)" = GLIBC_2.39
-      - name: Bundle the Vulkan loader (Windows)
-        if: runner.os == 'Windows'
+          cargo build --release --locked
+      - name: Bundle the Vulkan loader
         shell: pwsh
         run: |
           $dll = Get-Item "$env:VULKAN_SDK\runtime\x64\vulkan-1.dll" -ErrorAction Stop
@@ -263,145 +170,55 @@ jobs:
           if ($version -ne [version]'1.4.363.0') {
             throw "Expected Vulkan runtime 1.4.363.0, got $version at $($dll.FullName)"
           }
-          Copy-Item $dll.FullName "target\${{ matrix.target }}\release\vulkan-1.dll"
-      - name: Smoke test (Unix)
-        if: runner.os != 'Windows'
-        run: ./target/${{ matrix.target }}/release/dictate help
-      - name: Smoke test (Windows)
-        if: runner.os == 'Windows'
+          Copy-Item $dll.FullName "target\$env:TARGET\release\vulkan-1.dll"
+      - name: Smoke test
         run: |
-          if (-not (Test-Path "target\${{ matrix.target }}\release\vulkan-1.dll")) { throw "Bundled Vulkan loader missing" }
-          .\target\${{ matrix.target }}\release\dictate.exe help
+          if (-not (Test-Path "target\$env:TARGET\release\vulkan-1.dll")) { throw "Bundled Vulkan loader missing" }
+          .\target\$env:TARGET\release\dictate.exe help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Download models
         shell: bash
         run: |
           set -eu
-          BIN=./target/${{ matrix.target }}/release/dictate
+          BIN="./target/$TARGET/release/dictate"
           "$BIN" download
           "$BIN" download --live
           "$BIN" download --fluid
           "$BIN" download --whisper
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            "$BIN" download --moonshine
-          fi
-      - name: Show linked libraries (Linux bundled builds)
-        if: runner.os == 'Linux' && matrix.asset != 'dictate-linux-x86_64'
-        run: ldd target/${{ matrix.target }}/release/dictate
-      - name: Package archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Stage installer files
         run: |
-          set -eu
-          ASSET="${{ matrix.asset }}"
-          TARGET="${{ matrix.target }}"
-          mkdir -p "$ASSET"
-          cp "target/$TARGET/release/dictate" "$ASSET/"
-          cp README.md LICENSE THIRD_PARTY_LICENSES.md "$ASSET/"
-          if [ "$RUNNER_OS" = Linux ]; then
-            cp packaging/vulkan/LICENSE.txt "$ASSET/LICENSE-vulkan-loader.txt"
-          fi
-          echo "Bundled runtime libraries:"
-          found=0
-          for f in "target/$TARGET/release/"*.dll "target/$TARGET/release/"*.dylib "target/$TARGET/release/"*.so*; do
-            [ -e "$f" ] || continue
-            cp "$f" "$ASSET/"
-            echo "  $(basename "$f")"
-            found=1
-          done
-          if [ "$found" = 0 ]; then
-            echo "  (none)"
-          fi
-          if [ "$ASSET" = "dictate-linux-x86_64" ]; then
-            cp /tmp/ort/runtimes/linux-x64/native/libonnxruntime.so "$ASSET/libonnxruntime.so"
-            cp /tmp/ort/LICENSE "$ASSET/LICENSE-onnxruntime"
-            echo "  libonnxruntime.so (from Microsoft.ML.OnnxRuntime 1.31.0, NuGet)"
-            echo "  LICENSE-onnxruntime (MIT, Microsoft)"
-          fi
-          tar -czf "$ASSET.tar.gz" "$ASSET"
-      - name: Stage installer files (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          $asset = "${{ matrix.asset }}"
-          $target = "${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $asset | Out-Null
-          Copy-Item "target\$target\release\dictate.exe" "$asset\"
-          Copy-Item "README.md" "$asset\"
-          Copy-Item "LICENSE" "$asset\"
-          Copy-Item "THIRD_PARTY_LICENSES.md" "$asset\"
-          Copy-Item "packaging\vulkan\LICENSE.txt" "$asset\LICENSE-vulkan-loader.txt"
+          New-Item -ItemType Directory -Force -Path $env:ASSET | Out-Null
+          Copy-Item "target\$env:TARGET\release\dictate.exe" "$env:ASSET\"
+          Copy-Item "README.md" "$env:ASSET\"
+          Copy-Item "LICENSE" "$env:ASSET\"
+          Copy-Item "THIRD_PARTY_LICENSES.md" "$env:ASSET\"
+          Copy-Item "packaging\vulkan\LICENSE.txt" "$env:ASSET\LICENSE-vulkan-loader.txt"
           Write-Output "Bundled runtime libraries:"
-          $libs = Get-ChildItem "target\$target\release" -File | Where-Object { $_.Name -match '\.(dll|dylib|so(\..*)?)$' }
+          $libs = Get-ChildItem "target\$env:TARGET\release" -File | Where-Object { $_.Name -match '\.dll$' }
           if ($libs) {
             foreach ($lib in $libs) {
-              Copy-Item $lib.FullName "$asset\"
+              Copy-Item $lib.FullName "$env:ASSET\"
               Write-Output ("  " + $lib.Name)
             }
           } else {
             Write-Output "  (none)"
           }
-      - name: Build installer (Windows)
-        if: runner.os == 'Windows'
+      - name: Build installer
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DAppVersion=${{ needs.version.outputs.version }}" "/DSourceDir=$PWD\${{ matrix.asset }}" "/DOutputDir=$PWD" packaging\windows\dictate.iss
+          & $iscc "/DAppVersion=${{ needs.version.outputs.version }}" "/DSourceDir=$PWD\$env:ASSET" "/DOutputDir=$PWD" packaging\windows\dictate.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Write checksum (Unix)
-        if: runner.os != 'Windows'
+      - name: Write checksum
         run: |
-          shasum -a 256 "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256"
-          cat "${{ matrix.asset }}.tar.gz.sha256"
-      - name: Write checksum (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          $archive = "${{ matrix.asset }}-setup.exe"
+          $archive = "$env:ASSET-setup.exe"
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
           "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
           Get-Content "$archive.sha256"
-      - name: Check packaged binary transcribes (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          set -eu
-          ASSET="${{ matrix.asset }}"
-          rm -rf e2e-check
-          mkdir e2e-check
-          tar -xzf "$ASSET.tar.gz" -C e2e-check
-          if [ "$ASSET" = "dictate-linux-x86_64" ]; then
-            unset ORT_DYLIB_PATH
-          fi
-          if [ "$RUNNER_OS" = Linux ]; then
-            BIN="$(realpath "e2e-check/$ASSET/dictate")"
-            # LD_LIBRARY_PATH cannot hide a system loader. Require the packaged
-            # loader to win resolution, then disable every ICD (supported since
-            # loader 1.3.234) to prove startup and the visible CPU fallback.
-            unset LD_LIBRARY_PATH
-            ldd "$BIN" >e2e-check/linked.txt
-            cat e2e-check/linked.txt
-            grep -F "libvulkan.so.1 => $(dirname "$BIN")/libvulkan.so.1" e2e-check/linked.txt
-            mkdir e2e-check/bin
-            ln -s "$BIN" e2e-check/bin/dictate
-            LD_DEBUG=libs ./e2e-check/bin/dictate help 2>e2e-check/symlink.log
-            grep -F "calling init: $(dirname "$BIN")/libvulkan.so.1" e2e-check/symlink.log
-            if ! DICTATE_GPU=1 VK_LOADER_DRIVERS_DISABLE='*' "$BIN" transcribe --whisper tests/fixtures/jfk.wav >e2e-check/cpu.txt 2>e2e-check/cpu.log; then
-              cat e2e-check/cpu.txt e2e-check/cpu.log
-              exit 1
-            fi
-            cat e2e-check/cpu.txt e2e-check/cpu.log
-            grep -F 'Whisper: CPU (no GPU found)' e2e-check/cpu.log
-            grep -F 'warning: fallback: true; attempted=GPU; fallback=CPU; reason=CPU (no GPU found)' e2e-check/cpu.log
-            tr '[:upper:]' '[:lower:]' <e2e-check/cpu.txt | grep -q 'ask not what your country'
-          fi
-          OUT="$(./e2e-check/"$ASSET"/dictate transcribe tests/fixtures/jfk.wav)"
-          echo "$OUT"
-          echo "$OUT" | tr '[:upper:]' '[:lower:]' | grep -q "ask not what your country" || {
-            echo "transcription check failed: expected 'ask not what your country' in stdout"
-            exit 1
-          }
-      - name: Check installed app transcribes (Windows)
-        if: runner.os == 'Windows'
+      - name: Check installed app transcribes
         run: |
           $dir = "$env:RUNNER_TEMP\dictate-installed"
-          $setup = Start-Process -Wait -PassThru -FilePath ".\${{ matrix.asset }}-setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/MERGETASKS=!autostart", "/DIR=$dir"
+          $setup = Start-Process -Wait -PassThru -FilePath ".\$env:ASSET-setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/MERGETASKS=!autostart", "/DIR=$dir"
           if ($setup.ExitCode -ne 0) { Write-Error "installer exited with $($setup.ExitCode)"; exit 1 }
           if (-not (Test-Path "$dir\vulkan-1.dll")) { throw "Installed Vulkan loader missing" }
           & "$dir\dictate.exe" help
@@ -417,31 +234,15 @@ jobs:
       # since the release profile aborts on panic and the test harness cannot.
       - name: Transcribe real clips with every model
         shell: bash
-        run: |
-          set -eu
-          if [ "${{ matrix.asset }}" = "dictate-linux-x86_64" ]; then
-            export ORT_DYLIB_PATH=/tmp/ort/runtimes/linux-x64/native/libonnxruntime.so
-          fi
-          BIN=./target/${{ matrix.target }}/release/dictate
-          PYTHON=python3
-          if [ "$RUNNER_OS" = Windows ]; then BIN="$BIN.exe"; PYTHON=python; fi
-          "$PYTHON" -I scripts/check-real-models.py "$BIN"
+        run: python -I scripts/check-real-models.py "./target/$TARGET/release/dictate.exe"
       - uses: actions/upload-artifact@v7
-        if: needs.version.outputs.release != 'none' && runner.os != 'Windows'
+        if: needs.version.outputs.release != 'none'
         with:
           retention-days: 1
-          name: ${{ matrix.asset }}
+          name: ${{ env.ASSET }}
           path: |
-            ${{ matrix.asset }}.tar.gz
-            ${{ matrix.asset }}.tar.gz.sha256
-      - uses: actions/upload-artifact@v7
-        if: needs.version.outputs.release != 'none' && runner.os == 'Windows'
-        with:
-          retention-days: 1
-          name: ${{ matrix.asset }}
-          path: |
-            ${{ matrix.asset }}-setup.exe
-            ${{ matrix.asset }}-setup.exe.sha256
+            ${{ env.ASSET }}-setup.exe
+            ${{ env.ASSET }}-setup.exe.sha256
 
   release:
     permissions:
@@ -503,36 +304,15 @@ jobs:
         with:
           tag_name: v${{ env.VERSION }}
           files: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
             dist/*-setup.exe
             dist/*-setup.exe.sha256
           generate_release_notes: true
           body: |
-            ## Which file do I download?
+            ## Download
 
-            | Your system | File |
-            |---|---|
-            | Linux, x86_64 (most PCs) | `dictate-linux-x86_64.tar.gz` (works on any x86_64 CPU, no ONNX Runtime install needed) |
-            | Linux, aarch64 | `dictate-linux-aarch64.tar.gz` |
-            | macOS, Apple Silicon | `dictate-macos-aarch64.tar.gz` |
-            | Windows, x86_64 | `dictate-windows-x86_64-setup.exe` (installer) |
+            Windows (x86_64): run `dictate-windows-x86_64-setup.exe`. It downloads the speech model (~660 MB), adds Dictate to the Start menu, and starts it in the system tray. The installer isn't code-signed, so SmartScreen may warn: click More info → Run anyway.
 
-            There is no Intel macOS build (ONNX Runtime ships no prebuilt library for it).
-
-            The Linux binaries need glibc 2.39+ (Ubuntu 24.04+, Fedora 40+, Arch).
-
-            ## First run
-
-            **Windows:** run `dictate-windows-x86_64-setup.exe`. It downloads the speech model (~660 MB), adds Dictate to the Start menu, and starts it in the system tray. The installer isn't code-signed, so SmartScreen may warn: click More info → Run anyway.
-
-            **Linux and macOS:**
-
-            1. Unpack the archive.
-            2. `dictate download` — downloads the speech model (~660 MB).
-            3. `dictate daemon` — keeps the model loaded; see the README for hotkeys and key binds.
-
-            Verify downloads with `shasum -a 256 -c <file>.sha256` (Linux/macOS).
+            Linux and macOS: build from source; see the README's Install section.
 
       - name: Remove temporary artifacts after publishing the release
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8

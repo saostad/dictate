@@ -48,7 +48,7 @@ fn build_environment() -> anyhow::Result<Environment> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if !std::arch::is_x86_feature_detected!("avx2") {
         anyhow::bail!(
-            "This CPU has no AVX2, but this build bundles an ONNX Runtime that needs AVX2. Download the prebuilt Linux release from https://github.com/saostad/dictate/releases/latest (it works on any x86_64 CPU), or rebuild with: cargo build --release --no-default-features --features system-ort"
+            "This CPU has no AVX2, but this build bundles an ONNX Runtime that needs AVX2. Install ONNX Runtime from your package manager and rebuild with: cargo build --release --no-default-features --features system-ort (see the README section \"CPUs without AVX2\"), or use Whisper Tiny English, which does not need AVX2"
         );
     }
     Ok(parakeet_rs::ort::init().build()?)
