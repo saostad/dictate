@@ -31,6 +31,48 @@ pub(crate) const TRAY_ID: &str = "dictate";
 /// background.
 pub(crate) const LOADING_TEXT: &str = "dictate — Loading…";
 
+/// Cells in the text progress bar the tray shows while a model downloads.
+const DOWNLOAD_BAR_CELLS: u64 = 10;
+
+/// Background work the tray reflects: a model switch loading, possibly
+/// downloading its files first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Busy {
+    /// No switch running.
+    No,
+    /// A switch is loading its model.
+    Loading,
+    /// A switch is downloading its model's files.
+    Downloading(DownloadStatus),
+}
+
+/// A model download running as part of a switch: what and how far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadStatus {
+    /// Display name of the model being downloaded.
+    pub model: &'static str,
+    /// Progress, 0–100.
+    pub percent: u64,
+}
+
+/// `▰▰▰▰▱▱▱▱▱▱` for 40%: menus can't hold a real progress bar.
+pub(crate) fn download_bar(percent: u64) -> String {
+    let filled = (percent.min(100) * DOWNLOAD_BAR_CELLS / 100) as usize;
+    let empty = DOWNLOAD_BAR_CELLS as usize - filled;
+    format!("{}{}", "▰".repeat(filled), "▱".repeat(empty))
+}
+
+/// Tray status line while a model downloads, e.g.
+/// `dictate — Downloading Persian Nano ▰▰▰▰▱▱▱▱▱▱ 42%`.
+pub(crate) fn download_text(download: DownloadStatus) -> String {
+    format!(
+        "dictate — Downloading {} {} {}%",
+        download.model,
+        download_bar(download.percent),
+        download.percent.min(100)
+    )
+}
+
 /// Suffix of the Idle status label while the speech model is unloaded.
 pub(crate) const UNLOADED_SUFFIX: &str = " · model unloaded";
 
@@ -449,16 +491,23 @@ impl Tray {
         selected: Selection,
         threads: InferenceThreads,
         memory: MemoryStatus,
-        loading: bool,
+        busy: Busy,
         mic: Option<&str>,
     ) -> anyhow::Result<()> {
+        let loading = busy != Busy::No;
+        let download = match busy {
+            Busy::Downloading(download) => Some(download),
+            Busy::No | Busy::Loading => None,
+        };
         let (rgba, width, height) = icon_rgba(state);
         let icon = Icon::from_rgba(rgba, width, height)
             .map_err(|err| anyhow::anyhow!("Internal error: tray icon pixels rejected: {err}"))?;
         self.icon
             .set_icon(Some(icon))
             .map_err(|err| anyhow::anyhow!("Could not update the tray icon: {err}"))?;
-        let tooltip = if loading {
+        let tooltip = if let Some(download) = download {
+            download_text(download)
+        } else if loading {
             LOADING_TEXT.to_string()
         } else {
             tooltip_text(state, selected.runtime_mode(), mic)
@@ -466,7 +515,17 @@ impl Tray {
         self.icon
             .set_tooltip(Some(tooltip))
             .map_err(|err| anyhow::anyhow!("Could not update the tray tooltip: {err}"))?;
-        if loading {
+        // The macOS menu bar shows the download percentage or "Loading…"
+        // beside the icon, so unavailability is visible without the menu.
+        #[cfg(target_os = "macos")]
+        self.icon.set_title(match busy {
+            Busy::Downloading(download) => Some(format!("{}%", download.percent.min(100))),
+            Busy::Loading => Some("Loading…".to_string()),
+            Busy::No => None,
+        });
+        if let Some(download) = download {
+            self.status.set_text(download_text(download));
+        } else if loading {
             self.status.set_text(LOADING_TEXT);
         } else if memory.unloaded && state == State::Idle {
             self.status
@@ -572,6 +631,23 @@ pub(crate) fn open_target(target: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_bar_fills_one_cell_per_ten_percent_and_clamps() {
+        assert_eq!(download_bar(0), "▱▱▱▱▱▱▱▱▱▱");
+        assert_eq!(download_bar(42), "▰▰▰▰▱▱▱▱▱▱");
+        assert_eq!(download_bar(100), "▰▰▰▰▰▰▰▰▰▰");
+        assert_eq!(download_bar(250), "▰▰▰▰▰▰▰▰▰▰");
+    }
+
+    #[test]
+    fn download_text_names_model_bar_and_percent() {
+        let text = download_text(DownloadStatus {
+            model: "Persian Nano",
+            percent: 42,
+        });
+        assert_eq!(text, "dictate — Downloading Persian Nano ▰▰▰▰▱▱▱▱▱▱ 42%");
+    }
 
     fn center_pixel(state: State) -> [u8; 4] {
         let (rgba, width, height) = icon_rgba(state);

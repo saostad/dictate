@@ -43,6 +43,28 @@ fn warn_once(err: &anyhow::Error) {
     }
 }
 
+/// The app macOS notifications are posted as. Must stay what notify-rust
+/// picks on its own (its lookup of "use_default" fails and falls back to
+/// Finder), so setting it up front changes nothing visible.
+#[cfg(target_os = "macos")]
+const MACOS_NOTIFICATION_APP: &str = "com.apple.Finder";
+
+/// Call on the main thread before any notification thread starts (macOS).
+///
+/// Left unset, the first notification resolves its app through an
+/// AppleScript on the notifying thread. AppleScript sets up AppKit there,
+/// which can deadlock with the main thread creating `NSApplication` for
+/// the event loop: the daemon then hangs with no menu bar icon.
+pub(crate) fn init_on_main_thread() {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = notify_rust::set_application(MACOS_NOTIFICATION_APP) {
+        crate::daemon::log_line(format_args!(
+            "warning: fallback: true; could not set the notification app to \
+             {MACOS_NOTIFICATION_APP} ({err}); notifications use the app's own identity"
+        ));
+    }
+}
+
 /// Show a desktop notification, unless disabled. Returns immediately; failures
 /// warn once per process and never reach the caller.
 pub(crate) fn show(kind: Kind, summary: &str, body: &str) {
@@ -89,6 +111,21 @@ pub(crate) fn show_progress(body: &str) {
     if let Err(err) = show_status_blocking(body) {
         warn_once(&err);
     }
+}
+
+/// Show a status (replacing the previous one, e.g. "Loading…" → "Ready")
+/// without blocking the caller. Respects the notification switch; failures
+/// warn once per process.
+pub(crate) fn show_status(body: &str) {
+    if !enabled_now() {
+        return;
+    }
+    let body = body.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = show_status_blocking(&body) {
+            warn_once(&err);
+        }
+    });
 }
 
 /// A status notification that appears only if the work outlasts its delay.

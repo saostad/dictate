@@ -630,6 +630,10 @@ fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Pa
     if let Some(target) = view.switch_target {
         if view.downloading {
             ui.label(download_line(target, view.download_percent));
+            ui.add(
+                egui::ProgressBar::new(view.download_percent.min(100) as f32 / 100.0)
+                    .show_percentage(),
+            );
         } else {
             ui.label(speech_model_loading_line(target.model));
         }

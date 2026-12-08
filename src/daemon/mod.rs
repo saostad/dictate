@@ -425,16 +425,69 @@ pub(crate) fn mirror_to_log(line: &str) {
     }
 }
 
+/// How long a crash waits for its notification before the process aborts.
+const PANIC_NOTICE_WAIT: Duration = Duration::from_secs(2);
+
+/// Record a panic before the process dies. Release builds abort on panic
+/// and the menu bar app's stderr goes nowhere, so without this a crash
+/// leaves no trace: log what panicked and where to the daemon log, then show
+/// a notification (waiting at most [`PANIC_NOTICE_WAIT`] so a stuck
+/// notification can't keep a broken process alive).
+fn install_panic_report() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        let location = info
+            .location()
+            .map(|place| format!("{}:{}", place.file(), place.line()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("unnamed");
+        let line = format!("error: dictate crashed: {payload} (at {location}, thread {thread})");
+        // try_lock: the panicking thread may already hold the log lock.
+        if let Ok(mut slot) = LOG_FILE.try_lock()
+            && let Some(file) = slot.as_mut()
+        {
+            use std::io::Write;
+            if writeln!(file, "{line}").is_err() {
+                // stderr below is the last place left to report it.
+            }
+        }
+        default_hook(info);
+        let (done, waited) = mpsc::channel();
+        std::thread::spawn(move || {
+            crate::notify::show_now(
+                crate::notify::Kind::Error,
+                "dictate crashed",
+                "dictate hit an internal error and has to close. Details are in the daemon log; reopen dictate to keep dictating.",
+            );
+            if done.send(()).is_err() {
+                // The panicking thread stopped waiting; nothing to tell it.
+            }
+        });
+        if waited.recv_timeout(PANIC_NOTICE_WAIT).is_err() {
+            // Timed out or the notifier died: abort anyway, the log has it.
+        }
+    }));
+}
+
 /// Run `dictate daemon`. A fatal startup failure is mirrored to the log
 /// file too (its stderr twin is printed by `main`).
 pub(crate) fn run_daemon(background: bool) -> anyhow::Result<()> {
     detach_console(background);
     init_file_log();
+    install_panic_report();
     repair_autostart();
     run_daemon_inner().map_err(|err| {
         mirror_to_log(&format!("error: {err:#}"));
-        // A background launch (login, Start menu) has no console to show it.
-        if background {
+        // A background launch (login, Start menu) or the macOS app has no
+        // console to show it.
+        if background || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
             crate::notify::show_now(
                 crate::notify::Kind::Error,
                 "dictate could not start",
@@ -507,6 +560,8 @@ fn repair_autostart() {
 
 /// Load the model, bind the socket (Unix), serve commands.
 fn run_daemon_inner() -> anyhow::Result<()> {
+    // First, before any notification thread can race the event loop.
+    crate::notify::init_on_main_thread();
     crate::whisper_device::daemon_started();
     let (file_settings, settings_problem) = crate::config::load();
     if settings_problem.is_none() {
@@ -582,6 +637,7 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         "model loaded in {} ms. Ready: run \"dictate toggle\" to start/stop recording.",
         load_start.elapsed().as_millis()
     );
+    crate::notify::show_status("Ready to dictate.");
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     // Menu bar app: tray icon only, no Dock icon or app menu.
     #[cfg(target_os = "macos")]
@@ -862,8 +918,13 @@ fn setup_hotkey(
                 Ok(manager) => manager,
                 Err(err) => {
                     dlog!(
-                        "Could not register hotkey {}: {err}. Socket commands still work.",
+                        "error: Could not register hotkey {}: {err}. Socket commands still work.",
                         config.display
+                    );
+                    crate::notify::show(
+                        crate::notify::Kind::Error,
+                        &format!("dictate: shortcut {label} is not working"),
+                        "Another app may be using it. Choose a different shortcut in Settings; the menu bar icon still starts dictation.",
                     );
                     return;
                 }
@@ -1224,6 +1285,22 @@ impl DaemonApp {
 
     /// Refresh the tray icon and menu after a state or settings change
     /// (no tray: no-op).
+    /// What the tray shows for a running switch, with its download progress.
+    fn tray_busy(&self) -> crate::tray::Busy {
+        let Some(switch) = &self.mode_switch else {
+            return crate::tray::Busy::No;
+        };
+        let percent = lock_progress(&self.switch_progress).percent;
+        if switch.downloading && percent < 100 {
+            crate::tray::Busy::Downloading(crate::tray::DownloadStatus {
+                model: model_download_name(switch.target),
+                percent,
+            })
+        } else {
+            crate::tray::Busy::Loading
+        }
+    }
+
     fn sync_tray(&self) {
         if let Some(tray) = &self.tray
             && let Err(err) = tray.sync_state(
@@ -1234,7 +1311,7 @@ impl DaemonApp {
                     unload_after: self.settings.unload_after,
                     unloaded: self.models_unloaded,
                 },
-                self.mode_switch.is_some(),
+                self.tray_busy(),
                 self.tray_mic().as_deref(),
             )
         {
@@ -1338,7 +1415,16 @@ impl DaemonApp {
                     // The event loop is closed; the daemon is shutting down.
                 }
             }
-            Some(crate::tray::TrayAction::Quit) => event_loop.exit(),
+            Some(crate::tray::TrayAction::Quit) => {
+                dlog!("Quit from the tray menu");
+                // On this thread: the process exits right after.
+                crate::notify::show_now(
+                    crate::notify::Kind::Info,
+                    "dictate has quit",
+                    "Dictation is off until you open Dictate again.",
+                );
+                event_loop.exit();
+            }
             Some(crate::tray::TrayAction::SelectMode(mode)) => self.switch_mode(mode),
             Some(crate::tray::TrayAction::SelectSpeechModel(model)) => {
                 self.switch_speech_model(model)
@@ -1592,7 +1678,13 @@ impl DaemonApp {
         } else {
             crate::tray::SettingsChange::Mode(target.mode)
         };
-        Self::confirm_settings_change(&change, true);
+        // The switch made dictation unavailable: say plainly it's back.
+        dlog!("{}", change.log_line());
+        crate::notify::show_forced(
+            crate::notify::Kind::Info,
+            "dictate",
+            &format!("{} · Ready to dictate", change.notification_body()),
+        );
         self.mode_switch = None;
         self.sync_tray();
     }
@@ -2050,6 +2142,10 @@ impl DaemonApp {
     /// Repaint the Settings window if it is open (daemon state changed under
     /// it). Closed: no-op.
     fn refresh_settings(&self) {
+        // Download progress arrives here too: keep the tray's percentage live.
+        if self.mode_switch.is_some() {
+            self.sync_tray();
+        }
         if let Some(window) = &self.settings_window {
             window.request_redraw();
         }
@@ -2754,15 +2850,19 @@ fn run_model_switch_loader(
 ) {
     let name = model_download_name(target);
     if download_first {
-        crate::notify::show_progress(&format!("Downloading {name}…"));
+        crate::notify::show_progress(&format!(
+            "Downloading {name}… Dictation is paused until it is ready."
+        ));
         if download_for_switch(target, proxy, progress).is_err() {
             return;
         }
     }
-    let loading_notice =
-        crate::notify::delayed_status(BUSY_NOTICE_DELAY, &format!("Loading {name}…"));
+    // Shown at once: the menu is disabled and recordings are refused until
+    // the switch lands, however quick the load is.
+    crate::notify::show_progress(&format!(
+        "Loading {name}… Dictation is paused until it is ready."
+    ));
     let loaded = load_switch_model(target, previous, proxy, progress);
-    drop(loading_notice);
     let swap = match loaded {
         Ok(swap) => swap,
         Err(()) => {
@@ -2792,8 +2892,13 @@ fn download_for_switch(
     lock_progress(progress).percent = 0;
     let mut sent: Option<usize> = None;
     let mut on_progress = |downloaded: u64, total: u64| {
-        let percent = downloaded * 100 / total.max(1);
-        lock_progress(progress).percent = percent.min(100);
+        let percent = (downloaded * 100 / total.max(1)).min(100);
+        let changed = {
+            let mut shared = lock_progress(progress);
+            let changed = shared.percent != percent;
+            shared.percent = percent;
+            changed
+        };
         let reached = milestones_reached(percent);
         // Seed from the first report, so bytes already on disk (present
         // files count up front) don't fire stale milestones.
@@ -2804,7 +2909,8 @@ fn download_for_switch(
             *sent += 1;
             crate::notify::show_progress(&download_progress_body(target, milestone));
         }
-        if *sent != before {
+        // Every whole percent repaints the tray and Settings progress.
+        if changed || *sent != before {
             send_settings_refresh(proxy);
         }
     };
@@ -4050,10 +4156,13 @@ fn transcribe_worker(
                 }
                 let start = Instant::now();
                 match reload_model(&mut models, kind) {
-                    Ok(()) => dlog!(
-                        "model reloaded after idle in {} ms",
-                        start.elapsed().as_millis()
-                    ),
+                    Ok(()) => {
+                        dlog!(
+                            "model reloaded after idle in {} ms",
+                            start.elapsed().as_millis()
+                        );
+                        crate::notify::show_status("Speech model loaded. Ready to dictate.");
+                    }
                     Err(err) => {
                         let message = format!("{err:#}");
                         dlog!("error: dictate: could not reload the speech model: {message}");
