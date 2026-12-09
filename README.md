@@ -320,7 +320,9 @@ restarting the daemon:
 - **Speech model**: Parakeet TDT 0.6B v2, Fluid Speech Mini, Fluid Speech Pro,
   Whisper Tiny English, Persian 2B, Persian Nano, BuzzASR English, BuzzASR
   Persian, Nemotron Streaming, or Moonshine Tiny Streaming. Each has a
-  short explanation of its speed, accuracy, and memory trade-offs.
+  short explanation of its speed, accuracy, and memory trade-offs. English
+  models appear above Persian models, separated by a divider, with approximate
+  download sizes in parentheses next to each name.
 - **Dictation mode**: Whole recording, Type at pauses, or Live. Unsupported
   modes are disabled for the selected model. Choosing a different model
   selects a compatible mode automatically when needed.
@@ -404,7 +406,7 @@ on its next start. The Settings window has a checkbox for this too
 | Live | `mode = "live"` | Nemotron, Moonshine | types while speaking; Nemotron commits text sooner in our test, Moonshine commits completed phrases with less memory |
 
 Choose the **speech model** first in Settings or the tray, then choose a
-supported dictation mode. All six models are in the same model list; model
+supported dictation mode. All ten models are in the same model list; model
 names do not appear as dictation modes. Switching between compatible Whole
 and Pauses modes reuses the loaded model. Switching engines loads on a
 background thread, downloading missing files first. Changes are refused
@@ -468,7 +470,11 @@ restarts.
 ## Speech model
 
 Pick one of ten speech models in Settings or the tray under **Speech
-model**. The compatible modes and trade-offs are:
+model**. English models appear first, followed by a divider and Persian
+models. Each name includes its approximate download size in parentheses
+(not RAM usage); Moonshine's size includes its native runtime. Fluid Speech
+Pro is in the English group and also supports other European languages.
+The compatible modes and trade-offs are:
 
 | Speech model | Modes | Download | When to choose it |
 |---|---|---|---|
@@ -479,7 +485,7 @@ model**. The compatible modes and trade-offs are:
 | Persian Nano (Cohere Transcribe) | Whole / Pauses | about 640 MB | faster, lighter Persian (Farsi) dictation (8.5% WER on the same test set) |
 | BuzzASR English | Whole / Pauses | about 1.6 GB | Whisper-large-v3 fine-tuned for English; less accurate than Parakeet in our check (4.1% vs 1.4% WER on 13 LibriSpeech clips), often lowercase without punctuation, and about 9–10 s per recording on a 4-core i7-6700HQ (every recording encodes a full 30 s window) |
 | BuzzASR Persian | Whole / Pauses | about 1.65 GB | Whisper-large-v3 fine-tuned for Persian (Farsi); 9.9% WER / 2.6% CER on 20 Common Voice 26 test clips (Persian 2B 17.6%, Persian Nano 14.1% on the same clips), no punctuation, about 8 s per recording on a 4-core i7-6700HQ |
-| Whisper Tiny English | Whole / Pauses | about 42 MB | older CPUs or low RAM; fastest loading, with lower accuracy; Whole avoids its Pauses delay |
+| Whisper Tiny English | Whole / Pauses | about 44 MB | older CPUs or low RAM; fastest loading, with lower accuracy; Whole avoids its Pauses delay |
 | Nemotron Streaming | Live | about 900 MB extra | accurate streaming text on a fast computer with more RAM |
 | Moonshine Tiny Streaming | Live | about 62 MB including runtime | low-memory streaming and short finalization delay, with lower measured accuracy; Linux only |
 

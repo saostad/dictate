@@ -68,6 +68,26 @@ impl ModelChoice {
             Self::BuzzPersian => SpeechModel::BuzzPersian.display_name(),
         }
     }
+    pub(crate) const fn menu_group(self) -> &'static str {
+        match self {
+            Self::Persian | Self::PersianNano | Self::BuzzPersian => "Persian models",
+            _ => "English models",
+        }
+    }
+    /// Approximate download footprint, not runtime RAM usage.
+    pub(crate) const fn download_size(self) -> &'static str {
+        match self {
+            Self::Parakeet => "660 MB",
+            Self::Fluid => "300 MB",
+            Self::Whisper => "44 MB",
+            Self::Nemotron => "900 MB",
+            Self::Moonshine => "62 MB including runtime",
+            Self::FluidPro => "801 MB",
+            Self::Persian => "2.9 GB",
+            Self::PersianNano => "640 MB",
+            Self::BuzzEnglish | Self::BuzzPersian => "1.65 GB",
+        }
+    }
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "standard" | "parakeet" => Some(Self::Parakeet),

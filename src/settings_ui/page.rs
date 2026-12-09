@@ -76,7 +76,12 @@ pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
     (
         SpeechModel::FluidPro,
         SpeechModel::FluidPro.display_name(),
-        "Automatically detects 25 European languages in Whole and Pauses modes.",
+        "Supports English and automatically detects 25 European languages in Whole and Pauses modes.",
+    ),
+    (
+        SpeechModel::BuzzEnglish,
+        SpeechModel::BuzzEnglish.display_name(),
+        "Whisper-large-v3 tuned for English; often lowercase without punctuation, large download and slow on CPUs.",
     ),
     (
         SpeechModel::Persian,
@@ -87,11 +92,6 @@ pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
         SpeechModel::PersianNano,
         SpeechModel::PersianNano.display_name(),
         "Faster, lighter Persian (Farsi) dictation with slightly lower accuracy.",
-    ),
-    (
-        SpeechModel::BuzzEnglish,
-        SpeechModel::BuzzEnglish.display_name(),
-        "Whisper-large-v3 tuned for English; often lowercase without punctuation, large download and slow on CPUs.",
     ),
     (
         SpeechModel::BuzzPersian,
@@ -616,9 +616,20 @@ fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Pa
         ui,
         "Guidance is based on our CPU benchmark; results vary with your computer and voice.",
     );
+    explain(ui, "Sizes in parentheses are approximate downloads, not RAM usage.");
     let selected = crate::config::effective_selection(view.settings);
     let busy = view.shortcut_busy || view.switch_target.is_some();
+    let mut group = None;
     for (model, label, explanation) in SPEECH_MODEL_OPTIONS {
+        let next_group = model.menu_group();
+        if group != Some(next_group) {
+            if group.is_some() {
+                ui.separator();
+            }
+            ui.strong(next_group);
+            group = Some(next_group);
+        }
+        let label = format!("{label} (~{})", model.download_size());
         if ui
             .add_enabled(
                 !busy && model.available(),
@@ -1327,7 +1338,114 @@ mod tests {
     }
 
     #[test]
-    fn speech_model_options_cover_both_models_with_their_text() {
+    fn speech_model_menu_groups_render_sizes_and_preserve_selection() {
+        let settings = Settings::default();
+        let view = PageView {
+            settings: &settings,
+            mics: &[],
+            active_mic: None,
+            switch_target: None,
+            downloading: false,
+            download_percent: 0,
+            checking_speed: false,
+            last_speed_check: None,
+            wayland: false,
+            hyprland: false,
+            dictate_binds: None,
+            autostart_on: Some(false),
+            autostart_error: None,
+            shortcut_error: None,
+            shortcut_status: None,
+            shortcut_busy: false,
+            dictionary: &Default::default(),
+            version: "test",
+        };
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut draw = |ui: &mut egui::Ui| speech_model_section(ui, &view, &mut actions);
+        let mut output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+        output.textures_delta.clear();
+        let text: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        let labels: Vec<_> = text.iter().map(|text| text.galley.text()).collect();
+        let expected = [
+            "English models",
+            "Parakeet TDT 0.6B v2 (~660 MB)",
+            "Fluid Speech Mini (~300 MB)",
+            "Whisper Tiny English (~44 MB)",
+            "Nemotron Streaming (~900 MB)",
+            "Moonshine Tiny Streaming (~62 MB including runtime)",
+            "Fluid Speech Pro (~801 MB)",
+            "BuzzASR English (~1.65 GB)",
+            "Persian models",
+            "Persian 2B (Cohere Transcribe) (~2.9 GB)",
+            "Persian Nano (Cohere Transcribe) (~640 MB)",
+            "BuzzASR Persian (~1.65 GB)",
+        ];
+        let rendered: Vec<_> = labels
+            .iter()
+            .copied()
+            .filter(|label| expected.contains(label))
+            .collect();
+        assert_eq!(rendered, expected);
+        let english_end = text
+            .iter()
+            .find(|t| t.galley.text() == expected[7])
+            .unwrap()
+            .pos.y;
+        let persian_start = text
+            .iter()
+            .find(|t| t.galley.text() == expected[8])
+            .unwrap()
+            .pos.y;
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::LineSegment { points, .. }
+                if points[0].y > english_end && points[0].y < persian_start
+        )));
+        let tray_models: Vec<_> = crate::tray::MODEL_MENU
+            .iter()
+            .map(|(model, _, _)| *model)
+            .collect();
+        let page_models: Vec<_> = SPEECH_MODEL_OPTIONS
+            .iter()
+            .map(|(model, _, _)| *model)
+            .collect();
+        assert_eq!(tray_models, page_models);
+        let nano = text.iter().find(|t| t.galley.text() == expected[10]).unwrap();
+        let pos = nano.pos + nano.galley.size() / 2.0;
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                &mut draw,
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            actions,
+            vec![PageAction::SelectSpeechModel(SpeechModel::PersianNano)]
+        );
+    }
+
+    #[test]
+    fn speech_model_options_cover_all_models_with_their_text() {
         let models: Vec<SpeechModel> = SPEECH_MODEL_OPTIONS
             .iter()
             .map(|(model, _, _)| *model)
@@ -1341,9 +1459,9 @@ mod tests {
                 SpeechModel::Nemotron,
                 SpeechModel::Moonshine,
                 SpeechModel::FluidPro,
+                SpeechModel::BuzzEnglish,
                 SpeechModel::Persian,
                 SpeechModel::PersianNano,
-                SpeechModel::BuzzEnglish,
                 SpeechModel::BuzzPersian,
             ]
         );

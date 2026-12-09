@@ -295,6 +295,11 @@ pub(crate) const MODEL_MENU: [(ModelChoice, &str, &str); 10] = [
         ModelChoice::FluidPro.display_name(),
     ),
     (
+        ModelChoice::BuzzEnglish,
+        "dictate-model-buzz-english",
+        ModelChoice::BuzzEnglish.display_name(),
+    ),
+    (
         ModelChoice::Persian,
         "dictate-model-persian",
         ModelChoice::Persian.display_name(),
@@ -303,11 +308,6 @@ pub(crate) const MODEL_MENU: [(ModelChoice, &str, &str); 10] = [
         ModelChoice::PersianNano,
         "dictate-model-persian-nano",
         ModelChoice::PersianNano.display_name(),
-    ),
-    (
-        ModelChoice::BuzzEnglish,
-        "dictate-model-buzz-english",
-        ModelChoice::BuzzEnglish.display_name(),
     ),
     (
         ModelChoice::BuzzPersian,
@@ -398,7 +398,24 @@ pub(crate) fn build_tray(
     }
     let model_menu = Submenu::new("Speech model", true);
     let mut model_items = Vec::new();
+    model_menu
+        .append(&MenuItem::new("Approximate download sizes", false, None))
+        .context("Could not build the tray menu")?;
+    let mut group = None;
     for (value, id, label) in MODEL_MENU {
+        let next_group = value.menu_group();
+        if group != Some(next_group) {
+            if group.is_some() {
+                model_menu
+                    .append(&PredefinedMenuItem::separator())
+                    .context("Could not build the tray menu")?;
+            }
+            model_menu
+                .append(&MenuItem::new(next_group, false, None))
+                .context("Could not build the tray menu")?;
+            group = Some(next_group);
+        }
+        let label = format!("{label} (~{})", value.download_size());
         let item =
             CheckMenuItem::with_id(id, label, value.available(), selected.model == value, None);
         model_menu
