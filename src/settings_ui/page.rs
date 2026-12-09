@@ -616,7 +616,10 @@ fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Pa
         ui,
         "Guidance is based on our CPU benchmark; results vary with your computer and voice.",
     );
-    explain(ui, "Sizes in parentheses are approximate downloads, not RAM usage.");
+    explain(
+        ui,
+        "Sizes in parentheses are approximate downloads, not RAM usage.",
+    );
     let selected = crate::config::effective_selection(view.settings);
     let busy = view.shortcut_busy || view.switch_target.is_some();
     let mut group = None;
@@ -1398,12 +1401,14 @@ mod tests {
             .iter()
             .find(|t| t.galley.text() == expected[7])
             .unwrap()
-            .pos.y;
+            .pos
+            .y;
         let persian_start = text
             .iter()
             .find(|t| t.galley.text() == expected[8])
             .unwrap()
-            .pos.y;
+            .pos
+            .y;
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape,
             egui::Shape::LineSegment { points, .. }
@@ -1418,7 +1423,10 @@ mod tests {
             .map(|(model, _, _)| *model)
             .collect();
         assert_eq!(tray_models, page_models);
-        let nano = text.iter().find(|t| t.galley.text() == expected[10]).unwrap();
+        let nano = text
+            .iter()
+            .find(|t| t.galley.text() == expected[10])
+            .unwrap();
         let pos = nano.pos + nano.galley.size() / 2.0;
         for pressed in [true, false] {
             let mut output = ctx.run_ui(
