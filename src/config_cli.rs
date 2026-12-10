@@ -42,6 +42,9 @@ pub(crate) fn parse(key: &str, value: &str) -> Result<PageAction, crate::cli::Us
             config::Mode::Live => config::DictationMode::Live,
             config::Mode::Moonshine => return Err(bad()),
         }),
+        "model" if value == config::PERSIAN_2B => {
+            return Err(crate::cli::UsageError(config::PERSIAN_2B_REMOVED.into()));
+        }
         "model" => SelectSpeechModel(config::ModelChoice::parse(value).ok_or_else(bad)?),
         "inference-threads" => {
             SelectInferenceThreads(config::InferenceThreads::parse(value).ok_or_else(bad)?)

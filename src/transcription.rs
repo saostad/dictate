@@ -27,11 +27,12 @@ impl<'a> Options<'a> {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fluid" | "--fluid-pro" | "--whisper" | "--live" | "--moonshine"
-                | "--persian" | "--persian-nano" | "--buzz-english" | "--buzz-persian" => {
+                | "--persian-nano" | "--buzz-english" | "--buzz-persian" => {
                     if options.engine.replace(arg.as_str()).is_some() {
                         return Err(bad());
                     }
                 }
+                "--persian" => return Err(UsageError(config::PERSIAN_2B_REMOVED.into())),
                 "--segmented" => options.segmented = true,
                 "--format" => {
                     options.format = args.next().ok_or_else(bad)?;
@@ -181,12 +182,8 @@ impl Engine {
                 asr::Asr::load_whisper(&model::whisper_model_dir_checked()?)?,
                 false,
             ),
-            "persian" => Self::Batch(
-                asr::Asr::load_cohere(&model::persian_model_dir_checked()?)?,
-                false,
-            ),
             "persian-nano" => Self::Batch(
-                asr::Asr::load_cohere(&model::persian_nano_model_dir_checked()?)?,
+                asr::Asr::load_cohere(&model::persian_nano_load_dir()?)?,
                 false,
             ),
             "buzz-english" => Self::Batch(

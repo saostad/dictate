@@ -23,10 +23,10 @@ pub(crate) enum Action<'a> {
 pub(crate) fn command_usage(command: &str) -> Option<&'static str> {
     Some(match command {
         "download" => {
-            "Usage: dictate download [--live | --fluid | --fluid-pro | --whisper | --moonshine | --persian | --persian-nano | --buzz-english | --buzz-persian]"
+            "Usage: dictate download [--live | --fluid | --fluid-pro | --whisper | --moonshine | --persian-nano | --buzz-english | --buzz-persian]"
         }
         "transcribe" => {
-            "Usage: dictate transcribe [--live | --fluid | --fluid-pro | --whisper | --moonshine | --persian | --persian-nano | --buzz-english | --buzz-persian] [--segmented] [--format txt|json|srt|vtt] [-o FILE | --output FILE] <path | ->\nFormats: WAV, MP3, AAC-LC/M4A, FLAC, OGG/Vorbis, audio in MP4/MOV/MKV/WebM. Opus is not supported. Stdin (-) is spooled to disk.\nLong files use pause segmentation; --segmented also segments short clips. Whisper/Live/Moonshine use segment timestamps. Output files are saved atomically; input cannot be overwritten."
+            "Usage: dictate transcribe [--live | --fluid | --fluid-pro | --whisper | --moonshine | --persian-nano | --buzz-english | --buzz-persian] [--segmented] [--format txt|json|srt|vtt] [-o FILE | --output FILE] <path | ->\nFormats: WAV, MP3, AAC-LC/M4A, FLAC, OGG/Vorbis, audio in MP4/MOV/MKV/WebM. Opus is not supported. Stdin (-) is spooled to disk.\nLong files use pause segmentation; --segmented also segments short clips. Whisper/Live/Moonshine use segment timestamps. Output files are saved atomically; input cannot be overwritten."
         }
         "serve" => crate::server::USAGE,
         "listen" => "Usage: dictate listen",
@@ -63,7 +63,6 @@ fn model_flag(flag: &str) -> bool {
             | "--fluid-pro"
             | "--whisper"
             | "--moonshine"
-            | "--persian"
             | "--persian-nano"
             | "--buzz-english"
             | "--buzz-persian"
@@ -125,7 +124,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Action<'_>, UsageError> {
                 .as_slice(),
             [] | ["list"] | ["path"] | ["edit"] | ["add", _, _] | ["remove", _]
         ),
-        "download" => rest.is_empty() || (rest.len() == 1 && model_flag(&rest[0])),
+        "download" => {
+            if rest.len() == 1 && rest[0] == "--persian" {
+                return Err(UsageError(crate::config::PERSIAN_2B_REMOVED.to_owned()));
+            }
+            rest.is_empty() || (rest.len() == 1 && model_flag(&rest[0]))
+        }
         "transcribe" => {
             crate::transcription::Options::parse(rest)?;
             true
@@ -218,6 +222,19 @@ mod tests {
             vec!["dictionary", "list", "extra"],
         ] {
             assert!(parse(&args(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn removed_persian_2b_points_to_persian_nano() {
+        for arguments in [
+            vec!["download", "--persian"],
+            vec!["transcribe", "--persian", "x.wav"],
+            vec!["config", "set", "model", "persian"],
+        ] {
+            let err = parse(&args(&arguments)).unwrap_err();
+            assert!(err.0.contains("persian-nano"), "{arguments:?}: {}", err.0);
+            assert_eq!(err.0, crate::config::PERSIAN_2B_REMOVED);
         }
     }
 

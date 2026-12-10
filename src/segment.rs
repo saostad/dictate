@@ -37,7 +37,7 @@ const FORCE_SEARCH_FRAMES: usize = 93;
 /// Speech starts at p >= 0.5 ...
 pub(crate) const SPEECH_START_PROB: f32 = 0.5;
 /// ... and ends at p < 0.35 (hysteresis).
-const SPEECH_END_PROB: f32 = 0.35;
+pub(crate) const SPEECH_END_PROB: f32 = 0.35;
 
 /// Left context decoded ahead of every segment after the first: seconds of
 /// trailing 16 kHz audio before the segment, for accuracy at the cut.

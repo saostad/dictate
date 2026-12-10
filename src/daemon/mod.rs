@@ -30,6 +30,7 @@ macro_rules! dlog {
 pub(crate) mod socket;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -564,6 +565,8 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     crate::notify::init_on_main_thread();
     crate::whisper_device::daemon_started();
     let (file_settings, settings_problem) = crate::config::load();
+    // Read before the migration rewrites the file.
+    let replaced_persian_2b = settings_problem.is_none() && crate::config::names_persian_2b();
     if settings_problem.is_none() {
         match crate::config::migrate_selection(&file_settings) {
             Ok(Some(backup)) => dlog!(
@@ -583,6 +586,16 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     crate::moonshine::configure_threads(crate::moonshine::Threads::for_setting(
         crate::config::inference_threads(),
     ));
+    if replaced_persian_2b {
+        dlog!(
+            "warning: fallback: true; the settings name Persian 2B, which was removed from Dictate; using Persian Nano"
+        );
+        crate::notify::show(
+            crate::notify::Kind::Info,
+            "dictate: Persian 2B was replaced by Persian Nano",
+            "Persian Nano is smaller, faster and was more accurate in our tests. You don't need to do anything.",
+        );
+    }
     if let Some(problem) = settings_problem {
         let message = format!("{problem} Using defaults.");
         dlog!("error: {message}");
@@ -671,6 +684,8 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         event_loop.create_proxy(),
     );
     setup_hotkey(&event_loop, hotkey, &mut app);
+    delete_replaced_persian_models(loaded_asr_model);
+    start_persian_nano_update(loaded_asr_model);
     spawn_idle_ticker(event_loop.create_proxy());
     let result = event_loop
         .run_app(&mut app)
@@ -698,6 +713,89 @@ fn spawn_idle_ticker(proxy: EventLoopProxy<UserEvent>) {
                 break;
             }
         }
+    });
+}
+
+/// A Persian Nano update is downloading.
+static NANO_UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// A Persian Nano update is downloaded and waits for the next idle moment.
+static NANO_UPDATE_READY: AtomicBool = AtomicBool::new(false);
+/// When the last Persian Nano update attempt failed.
+static NANO_UPDATE_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Wait this long after a failed attempt: at login the network is often not
+/// connected yet.
+const NANO_UPDATE_RETRY: Duration = Duration::from_secs(10 * 60);
+
+fn nano_update_failed() -> MutexGuard<'static, Option<Instant>> {
+    NANO_UPDATE_FAILED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Delete the first Persian Nano and Persian 2B. Call only right after Persian
+/// Nano loaded from disk: the load takes the current version when it is
+/// complete, so neither is needed as a fallback any more.
+fn delete_replaced_persian_models(loaded: Option<crate::config::SpeechModel>) {
+    if loaded != Some(crate::config::SpeechModel::PersianNano) {
+        return;
+    }
+    match crate::model::remove_replaced_persian_models() {
+        Ok(removed) => {
+            for label in removed {
+                dlog!("Deleted {label}; the current Persian Nano is in use");
+            }
+        }
+        Err(err) => dlog!(
+            "warning: could not delete a replaced Persian model, which only takes up disk space: {err:#}"
+        ),
+    }
+}
+
+/// When Persian Nano is in use but an older model stands in for it, download
+/// the current one in the background while dictation keeps working.
+fn start_persian_nano_update(loaded: Option<crate::config::SpeechModel>) {
+    if loaded != Some(crate::config::SpeechModel::PersianNano)
+        || !crate::model::persian_nano_update_pending()
+    {
+        return;
+    }
+    let failed = *nano_update_failed();
+    if failed.is_some_and(|at| at.elapsed() < NANO_UPDATE_RETRY)
+        || NANO_UPDATE_RUNNING.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let size = crate::config::ModelChoice::PersianNano.download_size();
+    dlog!(
+        "warning: fallback: true; using an older Persian model while the current Persian Nano ({size}) downloads"
+    );
+    // A retry says nothing new, so each message is shown once per run.
+    let first_attempt = failed.is_none();
+    if first_attempt {
+        crate::notify::show(
+            crate::notify::Kind::Info,
+            "dictate: updating Persian Nano",
+            &format!(
+                "Downloading a more accurate version ({size}). You can keep dictating with the current one."
+            ),
+        );
+    }
+    std::thread::spawn(move || {
+        match crate::model::download_persian_nano_files_with_progress(|_, _| {}) {
+            Ok(()) => NANO_UPDATE_READY.store(true, Ordering::Release),
+            Err(err) => {
+                dlog!("error: dictate: Persian Nano update failed, retrying later: {err:#}");
+                *nano_update_failed() = Some(Instant::now());
+                if first_attempt {
+                    crate::notify::show(
+                        crate::notify::Kind::Error,
+                        "dictate: Persian Nano update failed",
+                        "Dictation still works with the previous version. Dictate will keep trying to download the new one.",
+                    );
+                }
+            }
+        }
+        NANO_UPDATE_RUNNING.store(false, Ordering::Release);
     });
 }
 
@@ -1530,6 +1628,27 @@ impl DaemonApp {
         self.refresh_settings();
     }
 
+    /// Switch to a Persian Nano update that finished downloading, between
+    /// recordings. The current model keeps working when it does not load.
+    fn install_persian_nano_update(&mut self) {
+        if self.state != State::Idle
+            || self.mode_switch.is_some()
+            || !NANO_UPDATE_READY.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        let selection = crate::config::effective_selection(&self.settings);
+        if self.models_unloaded
+            || self.loaded_asr_model != Some(crate::config::SpeechModel::PersianNano)
+            || selection.model != crate::config::ModelChoice::PersianNano
+        {
+            // Not in memory now: the next load picks the new files.
+            return;
+        }
+        dlog!("Persian Nano update downloaded; loading it");
+        self.begin_switch(selection);
+    }
+
     /// Before a recording: when the model was freed, have the worker load it
     /// back first. The audio queues behind the load, so nothing is lost; the
     /// slower first result is logged and shown.
@@ -1616,7 +1735,7 @@ impl DaemonApp {
         if !self.current_mode().is_streaming()
             && target.model.batch_model().is_some()
             && self.loaded_asr_model == target.model.batch_model()
-            && !switch_needs_download(target)
+            && !switch_needs_download(target, self.loaded_asr_model)
         {
             self.complete_switch(target);
             return;
@@ -1626,7 +1745,7 @@ impl DaemonApp {
 
     /// Load the selected engine off-thread, then ask the worker to swap it in.
     fn begin_switch(&mut self, target: SwitchTarget) {
-        let download_first = switch_needs_download(target);
+        let download_first = switch_needs_download(target, self.loaded_asr_model);
         lock_progress(&self.switch_progress).percent = 0;
         self.mode_switch = Some(ModelSwitch {
             target,
@@ -1679,14 +1798,23 @@ impl DaemonApp {
             crate::tray::SettingsChange::Mode(target.mode)
         };
         // The switch made dictation unavailable: say plainly it's back.
-        dlog!("{}", change.log_line());
+        let body = if previous == target && target.model == crate::config::ModelChoice::PersianNano
+        {
+            // Nothing was chosen: a background update replaced the model.
+            dlog!("Persian Nano updated");
+            "Persian Nano was updated".to_string()
+        } else {
+            dlog!("{}", change.log_line());
+            change.notification_body()
+        };
         crate::notify::show_forced(
             crate::notify::Kind::Info,
             "dictate",
-            &format!("{} · Ready to dictate", change.notification_body()),
+            &format!("{body} · Ready to dictate"),
         );
         self.mode_switch = None;
         self.sync_tray();
+        start_persian_nano_update(self.loaded_asr_model);
     }
 
     /// Log + notify a start request refused while a mode switch loads, and
@@ -2730,6 +2858,7 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                     self.models_unloaded = false;
                     self.last_activity = Instant::now();
                     self.complete_switch(target);
+                    delete_replaced_persian_models(self.loaded_asr_model);
                 }
                 self.refresh_settings();
             }
@@ -2744,7 +2873,13 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
             UserEvent::Menu(event) => self.handle_menu(event, event_loop),
             UserEvent::OpenSettings => self.open_settings(event_loop),
             UserEvent::SettingsRefresh => self.refresh_settings(),
-            UserEvent::IdleTick => self.check_idle_unload(),
+            UserEvent::IdleTick => {
+                self.install_persian_nano_update();
+                if nano_update_failed().is_some() {
+                    start_persian_nano_update(self.loaded_asr_model);
+                }
+                self.check_idle_unload();
+            }
             #[cfg(target_os = "linux")]
             UserEvent::WaylandShortcut(generation, event) => {
                 if generation == self.wayland_generation {
@@ -2822,8 +2957,10 @@ fn model_download_name(target: SwitchTarget) -> &'static str {
     target.model.display_name()
 }
 
-fn switch_needs_download(target: SwitchTarget) -> bool {
-    use crate::config::{DictationMode, ModelChoice};
+/// Whether a switch must download first. A model that stands in for Persian
+/// Nano while its update downloads is enough for a mode change.
+fn switch_needs_download(target: SwitchTarget, loaded: Option<crate::config::SpeechModel>) -> bool {
+    use crate::config::{DictationMode, ModelChoice, SpeechModel};
     let model_missing = match target.model {
         ModelChoice::Parakeet => crate::model::model_dir_checked().is_err(),
         ModelChoice::Fluid => crate::model::fluid_model_dir_checked().is_err(),
@@ -2831,8 +2968,11 @@ fn switch_needs_download(target: SwitchTarget) -> bool {
         ModelChoice::Whisper => crate::model::whisper_model_dir_checked().is_err(),
         ModelChoice::Nemotron => crate::model::live_model_dir_checked().is_err(),
         ModelChoice::Moonshine => crate::model::check_moonshine_ready().is_err(),
-        ModelChoice::Persian => crate::model::persian_model_dir_checked().is_err(),
-        ModelChoice::PersianNano => crate::model::persian_nano_model_dir_checked().is_err(),
+        ModelChoice::PersianNano => {
+            crate::model::persian_nano_model_dir_checked().is_err()
+                && !(loaded == Some(SpeechModel::PersianNano)
+                    && crate::model::persian_nano_update_pending())
+        }
         ModelChoice::BuzzEnglish => crate::model::buzz_english_model_dir_checked().is_err(),
         ModelChoice::BuzzPersian => crate::model::buzz_persian_model_dir_checked().is_err(),
     };
@@ -2930,9 +3070,6 @@ fn download_for_switch(
         ModelChoice::Whisper => {
             crate::model::download_whisper_files_with_progress(&mut on_progress)
         }
-        ModelChoice::Persian => {
-            crate::model::download_persian_files_with_progress(&mut on_progress)
-        }
         ModelChoice::PersianNano => {
             crate::model::download_persian_nano_files_with_progress(&mut on_progress)
         }
@@ -3004,9 +3141,7 @@ fn load_asr_for_switch(model: crate::config::SpeechModel) -> Result<crate::asr::
         }
         crate::config::SpeechModel::Whisper => crate::model::whisper_model_dir_checked()
             .and_then(|dir| crate::asr::Asr::load_whisper(&dir)),
-        crate::config::SpeechModel::Persian => crate::model::persian_model_dir_checked()
-            .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
-        crate::config::SpeechModel::PersianNano => crate::model::persian_nano_model_dir_checked()
+        crate::config::SpeechModel::PersianNano => crate::model::configured_persian_nano_dir()
             .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
         crate::config::SpeechModel::BuzzEnglish => crate::model::buzz_english_model_dir_checked()
             .and_then(|dir| crate::asr::Asr::load_buzz(&dir)),

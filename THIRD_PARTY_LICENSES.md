@@ -66,12 +66,11 @@ MIT-licensed whisper.cpp above).
 - License: CC BY 4.0. [Upstream license](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/blob/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581/LICENSE) and [notice](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/blob/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581/NOTICE).
 - [Pinned export](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/tree/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581) downloads with `dictate download --fluid-pro`.
 
-### Persian 2B and Persian Nano (Cohere Transcribe 2.0 fine-tunes)
+### Persian Nano (Cohere Transcribe 2.0 Nano fine-tune)
 
-- Attribution: Cohere Transcribe 2.0 and Cohere Transcribe 2.0 Nano by Cohere Labs, fine-tuned for Persian (Farsi) by saostad on `shekar-ai/Neyshekar` and Mozilla Common Voice (both CC0-1.0).
+- Attribution: Cohere Transcribe 2.0 Nano by Cohere Labs, fine-tuned for Persian (Farsi) by saostad on `shekar-ai/Neyshekar`, Mozilla Common Voice and `MahtaFetrat/Mana-TTS` (all CC0-1.0) and the Persian part of [`google/fleurs`](https://huggingface.co/datasets/google/fleurs) (© Google, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); text spelling normalized).
 - License: Apache 2.0.
-- [Pinned 2B export](https://huggingface.co/saostad/cohere-transcribe-2.0-fa/tree/e2d4c78f68be6e4d81eb6953fa9062f65cb1983f/onnx) downloads with `dictate download --persian`.
-- [Pinned Nano export](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/tree/3dba79ea7efefe06941b03109b2b1e4053896d4b/onnx) downloads with `dictate download --persian-nano`.
+- [Pinned export](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/tree/2413484ffaf91d05f6d468907229040d1fe05fae/onnx) downloads with `dictate download --persian-nano`.
 
 ### BuzzASR English and BuzzASR Persian (Whisper-large-v3 fine-tunes)
 

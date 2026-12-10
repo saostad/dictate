@@ -3,9 +3,9 @@
 Superwhisper-like voice typing in Rust: press a hotkey, speak, release,
 and the text is typed into the focused input. No Tauri, webview or Electron.
 
-Choose from ten local speech models: **Parakeet TDT 0.6B v2**, **Fluid
-Speech Mini**, **Fluid Speech Pro**, **Whisper Tiny English**, **Persian 2B** and
-**Persian Nano** (Cohere Transcribe 2.0 fine-tuned for Persian/Farsi),
+Choose from nine local speech models: **Parakeet TDT 0.6B v2**, **Fluid
+Speech Mini**, **Fluid Speech Pro**, **Whisper Tiny English**,
+**Persian Nano** (Cohere Transcribe 2.0 Nano fine-tuned for Persian/Farsi),
 **BuzzASR English** and **BuzzASR Persian** (Whisper-large-v3 fine-tunes),
 **Nemotron** for Live mode, and **Moonshine Tiny Streaming** for
 phrase-by-phrase dictation (Linux only).
@@ -161,7 +161,6 @@ dictate transcribe --help         # every command accepts --help or -h
 dictate download                  # default NVIDIA Parakeet model
 dictate download --fluid          # Parakeet + optional Fluid Speech Mini
 dictate download --fluid-pro      # Fluid Speech Pro INT8 + pause detector
-dictate download --persian        # Persian 2B (Cohere Transcribe) + pause detector
 dictate download --persian-nano   # Persian Nano (Cohere Transcribe) + pause detector
 dictate download --buzz-english   # BuzzASR English (Whisper-large-v3) + pause detector
 dictate download --buzz-persian   # BuzzASR Persian (Whisper-large-v3) + pause detector
@@ -171,7 +170,6 @@ dictate download --moonshine      # optional Moonshine streaming runtime/model
 dictate transcribe x.wav
 dictate transcribe --fluid x.wav
 dictate transcribe --fluid-pro x.wav
-dictate transcribe --persian x.wav
 dictate transcribe --persian-nano x.wav
 dictate transcribe --buzz-english x.wav
 dictate transcribe --buzz-persian x.wav
@@ -191,7 +189,7 @@ launches print usage to stderr and exit 2 (launching the macOS app runs the daem
 
 `download --whisper` fetches Whisper and the pause detector without Parakeet;
 `download --moonshine` fetches its own model and runtime without Parakeet.
-Like Whisper, `download --fluid-pro`, `--persian`, `--persian-nano`,
+Like Whisper, `download --fluid-pro`, `--persian-nano`,
 `--buzz-english` and `--buzz-persian` fetch their model and the pause detector.
 The `--fluid` and `--live` download commands also fetch the default Parakeet
 model and pause detector if missing. Downloads need a network connection;
@@ -318,7 +316,7 @@ restarting the daemon:
 - **Microphone**: pick the microphone (or the system default) and see which
   one the last recording used.
 - **Speech model**: Parakeet TDT 0.6B v2, Fluid Speech Mini, Fluid Speech Pro,
-  Whisper Tiny English, Persian 2B, Persian Nano, BuzzASR English, BuzzASR
+  Whisper Tiny English, Persian Nano, BuzzASR English, BuzzASR
   Persian, Nemotron Streaming, or Moonshine Tiny Streaming. Each has a
   short explanation of its speed, accuracy, and memory trade-offs. English
   models appear above Persian models, separated by a divider, with approximate
@@ -469,7 +467,7 @@ restarts.
 
 ## Speech model
 
-Pick one of ten speech models in Settings or the tray under **Speech
+Pick one of nine speech models in Settings or the tray under **Speech
 model**. English models appear first, followed by a divider and Persian
 models. Each name includes its approximate download size in parentheses
 (not RAM usage); Moonshine's size includes its native runtime. Fluid Speech
@@ -481,10 +479,9 @@ The compatible modes and trade-offs are:
 | Parakeet TDT 0.6B v2 (default) | Whole / Pauses | about 660 MB | fastest transcription and best measured accuracy; higher memory use and an AVX2 CPU required with the bundled runtime |
 | Fluid Speech Mini | Whole / Pauses | about 300 MB extra | good measured accuracy with less RAM than Parakeet; slower in our test |
 | Fluid Speech Pro | Whole / Pauses | about 801 MB | automatic detection across 25 European languages, including English |
-| Persian 2B (Cohere Transcribe) | Whole / Pauses | about 2.9 GB | Persian (Farsi) dictation with the best accuracy (6.6% WER on a held-out Persian test set); slower on older CPUs |
-| Persian Nano (Cohere Transcribe) | Whole / Pauses | about 640 MB | faster, lighter Persian (Farsi) dictation (8.5% WER on the same test set) |
+| Persian Nano (Cohere Transcribe) | Whole / Pauses | about 660 MB | recommended for Persian (Farsi); see the check below |
 | BuzzASR English | Whole / Pauses | about 1.6 GB | Whisper-large-v3 fine-tuned for English; less accurate than Parakeet in our check (4.1% vs 1.4% WER on 13 LibriSpeech clips), often lowercase without punctuation, and about 9–10 s per recording on a 4-core i7-6700HQ (every recording encodes a full 30 s window) |
-| BuzzASR Persian | Whole / Pauses | about 1.65 GB | Whisper-large-v3 fine-tuned for Persian (Farsi); 9.9% WER / 2.6% CER on 20 Common Voice 26 test clips (Persian 2B 17.6%, Persian Nano 14.1% on the same clips), no punctuation, about 8 s per recording on a 4-core i7-6700HQ |
+| BuzzASR Persian | Whole / Pauses | about 1.65 GB | Whisper-large-v3 fine-tuned for Persian (Farsi); 9.9% WER / 2.6% CER on 20 Common Voice 26 test clips (the first Persian Nano 14.1% on the same clips), no punctuation, about 8 s per recording on a 4-core i7-6700HQ |
 | Whisper Tiny English | Whole / Pauses | about 44 MB | older CPUs or low RAM; fastest loading, with lower accuracy; Whole avoids its Pauses delay |
 | Nemotron Streaming | Live | about 900 MB extra | accurate streaming text on a fast computer with more RAM |
 | Moonshine Tiny Streaming | Live | about 62 MB including runtime | low-memory streaming and short finalization delay, with lower measured accuracy; Linux only |
@@ -575,7 +572,7 @@ shortcut). They live in
 
 Saved `mode` values describe behavior: `"whole"`, `"pauses"`, or `"live"`.
 Saved `model` values select the engine: `"standard"` (Parakeet; retained for
-compatibility), `"fluid"`, `"fluid-pro"`, `"whisper"`, `"persian"`, `"persian-nano"`,
+compatibility), `"fluid"`, `"fluid-pro"`, `"whisper"`, `"persian-nano"`,
 `"buzz-english"`, `"buzz-persian"`, `"nemotron"`, or `"moonshine"`.
 For example:
 
@@ -602,7 +599,7 @@ dictation reloads the model in a few seconds; your speech is recorded
 meanwhile and typed once it has loaded.
 
 Nemotron uses `mode = "live"` and `model = "nemotron"`. Streaming selections
-also retain `batch_model` (standard, fluid, fluid-pro, whisper, persian, persian-nano, buzz-english, or buzz-persian), the last Whole/Pauses
+also retain `batch_model` (standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, or buzz-persian), the last Whole/Pauses
 model used for startup fallback and the batch-only `listen` / unflagged
 `transcribe` commands. Use `transcribe --live` or `--moonshine` to explicitly
 transcribe a file with a streaming model.
@@ -676,11 +673,36 @@ Mini model is by FluidVoice, released under CC BY 4.0, built on NVIDIA
 Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra; `dictate download --fluid`
 fetches its ONNX export (about 300 MB). Fluid Speech Pro is also from
 FluidVoice and licensed under CC BY 4.0. It uses the INT8 ONNX export.
-The Persian models are Cohere Transcribe 2.0 (2B) and Cohere Transcribe 2.0
-Nano fine-tuned for Persian (Farsi) on about 134 hours of CC0 speech, released
-under Apache 2.0; `dictate download --persian` / `--persian-nano` fetch their
-INT8 ONNX exports (encoder + greedy decoder, no word timestamps, so Pauses
-types each segment as decoded on its own).
+Persian check (2026-12-09): `dictate benchmark` on a 4-core i7-6700HQ, Whole
+recording, test sentences none of the models was trained on. WER counts spelling
+variants such as `می زد` and `میزد` as equal. The 2B run shared the CPU with
+another test, so its times are upper bounds.
+
+| Recordings | Persian Nano | First Persian Nano | Persian 2B (removed) |
+|---|---|---|---|
+| 40 single sentences (Neyshekar) | 4.6% WER, 0.8 s | 6.5% WER, 1.0 s | 6.2% WER, 2.2 s |
+| 23 with several sentences, about 16 s (stitched Neyshekar clips) | 6.1% WER, 2.3 s | 44.9% WER, 3.0 s | 46.5% WER, 6.6 s |
+| 15 with several sentences, about 44 s (stitched Neyshekar clips) | 7.7% WER, 6.3 s | 54.0% WER, 8.6 s | 57.6% WER, 24.4 s |
+| 40 of continuous reading, about 20 s (FLEURS) | 9.5% WER, 2.9 s | 23.8% WER, 7.4 s | 17.3% WER, 15.2 s |
+| Peak memory | 1.8 GB | 1.8 GB | 3.5 GB |
+
+Persian Nano is Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi) on
+about 235 hours of openly licensed speech, released under Apache 2.0; `dictate
+download --persian-nano` fetches its ONNX export (INT8 encoder + greedy decoder,
+no word timestamps, so Pauses types each segment as decoded on its own). It skips
+sentences when it hears several at once and invents text for silence, so Dictate
+cuts its recordings at pauses found by the voice detector and decodes only
+pieces with speech. If the first Persian Nano is installed, the daemon keeps
+using it while it downloads the current version in the background, then switches
+between recordings and deletes the first one.
+
+Persian 2B was removed because Persian Nano beat it in every check above.
+Settings that still name it (`model = "persian"`) move to Persian Nano the same
+way: the daemon says so, keeps a backup of the settings file, and uses the
+installed 2B until Persian Nano is ready, then deletes it. If you downloaded 2B
+but use another model, delete the folder `cohere-transcribe-2.0-fa-int8` next to
+the other models to free 2.9 GB.
+
 BuzzASR English and BuzzASR Persian are Lemn Lab and EleutherAI's full
 fine-tunes of OpenAI Whisper-large-v3, released under MIT. BuzzASR replaces
 Whisper's tokenizer, so whisper.cpp cannot run them; `dictate download

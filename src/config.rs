@@ -4,7 +4,7 @@
 //! lines, `key = true|false` and `key = "string"`. Keys are `sounds` and
 //! `notifications` (bool, default true), `mode`
 //! (`"whole"`/`"pauses"`/`"live"`, default `"whole"`), `model`
-//! (`"standard"`/`"fluid"`/`"fluid-pro"`/`"whisper"`/`"persian"`/`"persian-nano"`/`"buzz-english"`/`"buzz-persian"`/`"nemotron"`/`"moonshine"`), `hotkey`
+//! (`"standard"`/`"fluid"`/`"fluid-pro"`/`"whisper"`/`"persian-nano"`/`"buzz-english"`/`"buzz-persian"`/`"nemotron"`/`"moonshine"`), `hotkey`
 //! (string, default `Ctrl+Shift+Space`), `microphone` (string, default `""` =
 //! the system default input) and `inference_threads` (`"auto"`, `"1"` or
 //! `"2"`, default `"auto"`) and `unload_after` (`"never"`, `"5"`, `"20"`,
@@ -112,8 +112,6 @@ pub(crate) enum SpeechModel {
     Whisper,
     /// Fluid Speech Pro: multilingual Parakeet TDT.
     FluidPro,
-    /// Cohere Transcribe 2.0 fine-tuned for Persian (Farsi), 2B parameters.
-    Persian,
     /// Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi), 450M.
     PersianNano,
     /// BuzzASR English: Whisper-large-v3 fine-tuned for English.
@@ -130,7 +128,6 @@ impl SpeechModel {
             SpeechModel::Fluid => "fluid",
             SpeechModel::FluidPro => "fluid-pro",
             SpeechModel::Whisper => "whisper",
-            SpeechModel::Persian => "persian",
             SpeechModel::PersianNano => "persian-nano",
             SpeechModel::BuzzEnglish => "buzz-english",
             SpeechModel::BuzzPersian => "buzz-persian",
@@ -144,7 +141,6 @@ impl SpeechModel {
             SpeechModel::Fluid => "Fluid Speech Mini",
             SpeechModel::FluidPro => "Fluid Speech Pro",
             SpeechModel::Whisper => "Whisper Tiny English",
-            SpeechModel::Persian => "Persian 2B (Cohere Transcribe)",
             SpeechModel::PersianNano => "Persian Nano (Cohere Transcribe)",
             SpeechModel::BuzzEnglish => "BuzzASR English",
             SpeechModel::BuzzPersian => "BuzzASR Persian",
@@ -158,7 +154,6 @@ impl SpeechModel {
             "fluid" => Some(SpeechModel::Fluid),
             "fluid-pro" => Some(SpeechModel::FluidPro),
             "whisper" => Some(SpeechModel::Whisper),
-            "persian" => Some(SpeechModel::Persian),
             "persian-nano" => Some(SpeechModel::PersianNano),
             "buzz-english" => Some(SpeechModel::BuzzEnglish),
             "buzz-persian" => Some(SpeechModel::BuzzPersian),
@@ -171,13 +166,34 @@ impl SpeechModel {
             1 => SpeechModel::Fluid,
             2 => SpeechModel::Whisper,
             3 => SpeechModel::FluidPro,
-            4 => SpeechModel::Persian,
-            5 => SpeechModel::PersianNano,
-            6 => SpeechModel::BuzzEnglish,
-            7 => SpeechModel::BuzzPersian,
+            4 => SpeechModel::PersianNano,
+            5 => SpeechModel::BuzzEnglish,
+            6 => SpeechModel::BuzzPersian,
             _ => SpeechModel::Standard,
         }
     }
+}
+
+/// The settings name of Persian 2B, which was removed from Dictate.
+pub(crate) const PERSIAN_2B: &str = "persian";
+/// Refuses an explicit request for Persian 2B.
+pub(crate) const PERSIAN_2B_REMOVED: &str = "Persian 2B was removed from Dictate. Use persian-nano instead: it is smaller, faster and was more accurate in our tests.";
+
+/// Saved settings and environment variables that still name Persian 2B mean
+/// Persian Nano, so an update never leaves dictation without a model. The
+/// daemon tells the user.
+fn current_model_name(value: &str) -> &str {
+    if value == PERSIAN_2B {
+        SpeechModel::PersianNano.as_str()
+    } else {
+        value
+    }
+}
+
+fn warn_persian_2b(source: &str) {
+    eprintln!(
+        "warning: fallback: true; {source} names Persian 2B, which was removed from Dictate. Using Persian Nano."
+    );
 }
 
 /// Inference threads for the small local engines. Whisper's `Auto` stays
@@ -386,7 +402,9 @@ pub(crate) fn resolve_mode(
 /// the file value. An invalid or empty env falls through like an unset one.
 pub(crate) fn resolve_speech_model(file: SpeechModel, env: Option<&str>) -> SpeechModel {
     match env {
-        Some(value) if !value.is_empty() => SpeechModel::parse(value).unwrap_or(file),
+        Some(value) if !value.is_empty() => {
+            SpeechModel::parse(current_model_name(value)).unwrap_or(file)
+        }
         _ => file,
     }
 }
@@ -544,12 +562,15 @@ pub(crate) fn refresh_selection(file_mode: Mode, file_model: SpeechModel) {
         eprintln!("{warning}");
     }
     let model_env = std::env::var("DICTATE_SPEECH_MODEL").ok();
+    if model_env.as_deref() == Some(PERSIAN_2B) {
+        warn_persian_2b("DICTATE_SPEECH_MODEL");
+    }
     if let Some(value) = model_env.as_deref()
         && !value.is_empty()
-        && ModelChoice::parse(value).is_none()
+        && ModelChoice::parse(current_model_name(value)).is_none()
     {
         eprintln!(
-            "warning: invalid DICTATE_SPEECH_MODEL {value:?}: expected standard, fluid, fluid-pro, whisper, persian, persian-nano, buzz-english, buzz-persian, nemotron or moonshine"
+            "warning: invalid DICTATE_SPEECH_MODEL {value:?}: expected standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, buzz-persian, nemotron or moonshine"
         );
     }
     let (mode, model) = resolve_selection(
@@ -577,7 +598,7 @@ pub(crate) fn resolve_selection(
         mode = Mode::Moonshine;
     }
     let mut batch = resolve_speech_model(file_model, model_env);
-    if let Some(model) = model_env.and_then(ModelChoice::parse) {
+    if let Some(model) = model_env.and_then(|name| ModelChoice::parse(current_model_name(name))) {
         let selected = Selection::from_runtime(mode, batch).with_model(model);
         mode = selected.runtime_mode();
         if let Some(model) = selected.model.batch_model() {
@@ -623,7 +644,27 @@ pub(crate) fn config_path() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().join("config.toml"))
 }
 
-/// Rewrite only legacy streaming selections, preserving a complete backup.
+/// Whether the settings file or `DICTATE_SPEECH_MODEL` still names Persian 2B.
+pub(crate) fn names_persian_2b() -> bool {
+    std::env::var("DICTATE_SPEECH_MODEL").is_ok_and(|value| value == PERSIAN_2B)
+        || config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| text_names_persian_2b(&text))
+}
+
+fn text_names_persian_2b(text: &str) -> bool {
+    text.lines().any(|line| {
+        strip_comment(line)
+            .split_once('=')
+            .is_some_and(|(key, value)| {
+                matches!(key.trim(), "model" | "batch_model")
+                    && parse_string(value.trim()).is_ok_and(|value| value == PERSIAN_2B)
+            })
+    })
+}
+
+/// Rewrite only legacy streaming selections and the removed Persian 2B,
+/// preserving a complete backup.
 /// Ordinary loads and CLI commands stay read-only; the daemon calls this once.
 pub(crate) fn migrate_selection(settings: &Settings) -> anyhow::Result<Option<PathBuf>> {
     let Some(path) = config_path() else {
@@ -655,9 +696,13 @@ fn migrate_selection_at(path: &Path, settings: &Settings) -> anyhow::Result<Opti
     let legacy = raw_mode == Some(Mode::Moonshine)
         || (raw_mode == Some(Mode::Live)
             && raw_model.is_none_or(|model| model.batch_model().is_some()));
-    if !legacy {
+    let reason = if legacy {
+        "mode-model-split"
+    } else if text_names_persian_2b(&text) {
+        "persian-nano"
+    } else {
         return Ok(None);
-    }
+    };
     anyhow::ensure!(
         parse(&text).map_err(anyhow::Error::msg)? == *settings,
         "Settings changed during migration; leaving the file untouched"
@@ -665,7 +710,7 @@ fn migrate_selection_at(path: &Path, settings: &Settings) -> anyhow::Result<Opti
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let backup = path.with_extension(format!("toml.before-mode-model-split-{stamp}.bak"));
+    let backup = path.with_extension(format!("toml.before-{reason}-{stamp}.bak"));
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -703,7 +748,12 @@ pub(crate) fn load() -> (Settings, Option<String>) {
             Some(format!("Could not read {}: {err}", path.display())),
         ),
         Ok(text) => match parse(&text) {
-            Ok(settings) => (settings, None),
+            Ok(settings) => {
+                if text_names_persian_2b(&text) {
+                    warn_persian_2b("the settings file");
+                }
+                (settings, None)
+            }
             Err(problem) => (Settings::default(), Some(problem)),
         },
     }
@@ -785,9 +835,9 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                         "config.toml line {line_number}: invalid value for \"model\": {problem}"
                     )
                 })?;
-                chosen_model = Some(ModelChoice::parse(&parsed).ok_or_else(|| {
+                chosen_model = Some(ModelChoice::parse(current_model_name(&parsed)).ok_or_else(|| {
                     format!(
-                        "config.toml line {line_number}: invalid value for \"model\": expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\" (Whole/Pauses), or \"nemotron\" / \"moonshine\" (Live)"
+                        "config.toml line {line_number}: invalid value for \"model\": expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\" (Whole/Pauses), or \"nemotron\" / \"moonshine\" (Live)"
                     )
                 })?);
             }
@@ -795,7 +845,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                 let parsed = parse_string(value).map_err(|problem| {
                     format!("config.toml line {line_number}: invalid batch_model: {problem}")
                 })?;
-                batch_model = Some(SpeechModel::parse(&parsed).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro, whisper, persian, persian-nano, buzz-english or buzz-persian"))?);
+                batch_model = Some(SpeechModel::parse(current_model_name(&parsed)).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro, whisper, persian-nano, buzz-english or buzz-persian"))?);
             }
             "inference_threads" => {
                 let parsed = parse_string(value).map_err(|problem| {
@@ -914,7 +964,7 @@ fn escape(value: &str) -> String {
 fn render(settings: &Settings) -> String {
     let selection = Selection::from_settings(settings);
     let mut text = format!(
-        "# Play a short tone when recording starts and stops.\nsounds = {}\n# Show desktop notifications for errors and empty recordings.\nnotifications = {}\n# Dictation mode: \"whole\" (type once at stop), \"pauses\" (type at pauses), or \"live\" (stream while speaking).\nmode = \"{}\"\n# Speech model for whole/pauses: \"standard\" (Parakeet), \"fluid\", \"fluid-pro\", \"whisper\", \"persian\" or \"persian-nano\" (Persian), \"buzz-english\" or \"buzz-persian\" (BuzzASR). Live: \"nemotron\" or \"moonshine\".\nmodel = \"{}\"\n# Inference threads: \"auto\" (Whisper up to 2, Moonshine single-thread), \"1\" or \"2\" (Moonshine 2 = default threading, not exactly 2). Restart the daemon after changing it.\ninference_threads = \"{}\"\n# Free the speech model's memory after this many idle minutes: \"never\", \"5\", \"20\" (default), \"30\" or \"60\". The next recording reloads it.\nunload_after = \"{}\"\n# Global hotkey: tap to toggle, hold to talk. macOS names: Cmd, Option, Ctrl, Shift (e.g. Cmd+Option+Space); modifier-only shortcuts (at least two modifiers, macOS only, need Input Monitoring; pressing another key cancels).\nhotkey = \"{}\"\n# Microphone: \"\" means the system default input, or a device id (see \"dictate mics\").\nmicrophone = \"{}\"\n",
+        "# Play a short tone when recording starts and stops.\nsounds = {}\n# Show desktop notifications for errors and empty recordings.\nnotifications = {}\n# Dictation mode: \"whole\" (type once at stop), \"pauses\" (type at pauses), or \"live\" (stream while speaking).\nmode = \"{}\"\n# Speech model for whole/pauses: \"standard\" (Parakeet), \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\" (Persian), \"buzz-english\" or \"buzz-persian\" (BuzzASR). Live: \"nemotron\" or \"moonshine\".\nmodel = \"{}\"\n# Inference threads: \"auto\" (Whisper up to 2, Moonshine single-thread), \"1\" or \"2\" (Moonshine 2 = default threading, not exactly 2). Restart the daemon after changing it.\ninference_threads = \"{}\"\n# Free the speech model's memory after this many idle minutes: \"never\", \"5\", \"20\" (default), \"30\" or \"60\". The next recording reloads it.\nunload_after = \"{}\"\n# Global hotkey: tap to toggle, hold to talk. macOS names: Cmd, Option, Ctrl, Shift (e.g. Cmd+Option+Space); modifier-only shortcuts (at least two modifiers, macOS only, need Input Monitoring; pressing another key cancels).\nhotkey = \"{}\"\n# Microphone: \"\" means the system default input, or a device id (see \"dictate mics\").\nmicrophone = \"{}\"\n",
         settings.sounds,
         settings.notifications,
         selection.mode.as_str(),
@@ -1113,7 +1163,7 @@ mod tests {
         assert!(err.contains("line 1"), "unexpected: {err}");
         assert!(
             err.contains(
-                "expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\""
+                "expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\""
             ),
             "unexpected: {err}"
         );
@@ -1309,7 +1359,6 @@ mod tests {
                 SpeechModel::Fluid,
                 SpeechModel::Whisper,
                 SpeechModel::FluidPro,
-                SpeechModel::Persian,
                 SpeechModel::PersianNano,
                 SpeechModel::BuzzEnglish,
                 SpeechModel::BuzzPersian,
@@ -1503,6 +1552,41 @@ mod tests {
         );
         assert!(migrate_selection_at(&path, &settings).unwrap().is_none());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removed_persian_2b_becomes_persian_nano() {
+        assert_eq!(SpeechModel::parse(PERSIAN_2B), None);
+        assert_eq!(
+            resolve_selection(
+                Mode::Pauses,
+                SpeechModel::Fluid,
+                None,
+                None,
+                Some("persian")
+            ),
+            (Mode::Pauses, SpeechModel::PersianNano)
+        );
+        for original in [
+            "# mine\nmode = \"pauses\"\nmodel = \"persian\"\nhotkey = \"F8\"\n",
+            "mode = \"live\"\nmodel = \"nemotron\"\nbatch_model = \"persian\"\n",
+        ] {
+            let path = fresh_path("persian-2b-migration");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, original).unwrap();
+            let settings = parse(original).unwrap();
+            assert_eq!(settings.model, SpeechModel::PersianNano);
+            let backup = migrate_selection_at(&path, &settings).unwrap().unwrap();
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
+            let migrated = std::fs::read_to_string(&path).unwrap();
+            assert!(!text_names_persian_2b(&migrated), "{migrated}");
+            assert_eq!(parse(&migrated).unwrap(), settings);
+            assert!(migrate_selection_at(&path, &settings).unwrap().is_none());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        assert!(!text_names_persian_2b(
+            "# model = \"persian\"\nmodel = \"persian-nano\"\n"
+        ));
     }
 
     #[test]

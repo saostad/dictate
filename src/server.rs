@@ -89,12 +89,6 @@ const MODELS: &[Model] = &[
         flag: " --fluid-pro",
     },
     Model {
-        id: "cohere-transcribe-2.0-fa",
-        engine: "persian",
-        label: "Persian 2B (Cohere Transcribe)",
-        flag: " --persian",
-    },
-    Model {
         id: "cohere-transcribe-2.0-nano-fa",
         engine: "persian-nano",
         label: "Persian Nano (Cohere Transcribe)",
@@ -132,7 +126,6 @@ fn installed(m: &Model) -> bool {
         "whisper" => whisper_model_dir_checked(),
         "fluid" => fluid_model_dir_checked(),
         "fluid-pro" => fluid_pro_model_dir_checked(),
-        "persian" => persian_model_dir_checked(),
         "persian-nano" => persian_nano_model_dir_checked(),
         "buzz-english" => buzz_english_model_dir_checked(),
         "buzz-persian" => buzz_persian_model_dir_checked(),
@@ -151,7 +144,6 @@ fn model_dir(m: &Model) -> anyhow::Result<std::path::PathBuf> {
         "whisper" => whisper_model_dir(),
         "fluid" => fluid_model_dir(),
         "fluid-pro" => fluid_pro_model_dir(),
-        "persian" => persian_model_dir(),
         "persian-nano" => persian_nano_model_dir(),
         "buzz-english" => buzz_english_model_dir(),
         "buzz-persian" => buzz_persian_model_dir(),

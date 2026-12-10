@@ -58,13 +58,15 @@ struct PinnedModel {
     files: &'static [(&'static str, u64)],
 }
 
-/// Cohere Transcribe 2.0 fine-tuned for Persian (2B), INT8 ONNX export.
-const PERSIAN: PinnedModel = PinnedModel {
+/// Cohere Transcribe 2.0 fine-tuned for Persian (2B). Removed from Dictate and
+/// never downloaded any more: people who had chosen it keep dictating with the
+/// installed copy until [`PERSIAN_NANO`] has been downloaded and loaded.
+const PERSIAN_2B: PinnedModel = PinnedModel {
     label: "Persian 2B (Cohere Transcribe)",
     dir_name: "cohere-transcribe-2.0-fa-int8",
     base_url: "https://huggingface.co/saostad/cohere-transcribe-2.0-fa/resolve",
     revision: "e2d4c78f68be6e4d81eb6953fa9062f65cb1983f",
-    download_flag: "--persian",
+    download_flag: "--persian-nano",
     files: &[
         ("onnx/encoder_int8.onnx", 2_794_910),
         ("onnx/encoder_int8.onnx.data", 2_690_633_728),
@@ -76,9 +78,28 @@ const PERSIAN: PinnedModel = PinnedModel {
     ],
 };
 
-/// Cohere Transcribe 2.0 Nano fine-tuned for Persian (450M), INT8 ONNX export.
+/// Cohere Transcribe 2.0 Nano fine-tuned for Persian (450M), second version:
+/// INT8 encoder plus a cached decoder with float16 weights.
 const PERSIAN_NANO: PinnedModel = PinnedModel {
     label: "Persian Nano (Cohere Transcribe)",
+    dir_name: "cohere-transcribe-2.0-nano-fa-v2",
+    base_url: "https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/resolve",
+    revision: "2413484ffaf91d05f6d468907229040d1fe05fae",
+    download_flag: "--persian-nano",
+    files: &[
+        ("onnx/encoder_int8.onnx", 489_878_818),
+        ("onnx/decoder_cross_fp16.onnx", 16_792_332),
+        ("onnx/decoder_cached_fp16.onnx", 151_263_827),
+        ("onnx/mel_filters.npy", 131_712),
+        ("onnx/dictate.json", 813),
+        ("tokenizer.json", 1_816_684),
+    ],
+};
+
+/// The first Persian Nano. Never downloaded any more: an installed copy keeps
+/// working until [`PERSIAN_NANO`] has been downloaded and loaded.
+const PERSIAN_NANO_PREVIOUS: PinnedModel = PinnedModel {
+    label: "Persian Nano (Cohere Transcribe), first version",
     dir_name: "cohere-transcribe-2.0-nano-fa-int8",
     base_url: "https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa/resolve",
     revision: "3dba79ea7efefe06941b03109b2b1e4053896d4b",
@@ -613,11 +634,18 @@ fn pinned_size(model: &PinnedModel) -> u64 {
     model.files.iter().map(|(_, size)| size).sum()
 }
 
+/// One pinned download at a time: a Persian Nano update can run in the
+/// background while a model switch wants the same files.
+static PINNED_DOWNLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Download a pinned model plus the voice detector Pauses needs.
 fn download_pinned<F>(model: &PinnedModel, progress: F) -> anyhow::Result<()>
 where
     F: FnMut(u64, u64),
 {
+    let _one_at_a_time = PINNED_DOWNLOAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     download_files_with_progress(
         &pinned_dir(model)?,
         model.base_url,
@@ -632,27 +660,6 @@ fn download_pinned_cli(model: &PinnedModel) -> anyhow::Result<()> {
     download_pinned(model, |_, _| {})?;
     eprintln!("{} ready in {}", model.label, pinned_dir(model)?.display());
     Ok(())
-}
-
-/// The Persian 2B model directory. Creates nothing.
-pub fn persian_model_dir() -> anyhow::Result<PathBuf> {
-    pinned_dir(&PERSIAN)
-}
-
-/// The Persian 2B model directory, checked file by file.
-pub fn persian_model_dir_checked() -> anyhow::Result<PathBuf> {
-    pinned_dir_checked(&PERSIAN)
-}
-
-pub fn download_persian() -> anyhow::Result<()> {
-    download_pinned_cli(&PERSIAN)
-}
-
-pub fn download_persian_files_with_progress<F>(progress: F) -> anyhow::Result<()>
-where
-    F: FnMut(u64, u64),
-{
-    download_pinned(&PERSIAN, progress)
 }
 
 /// The BuzzASR English model directory. Creates nothing.
@@ -702,9 +709,90 @@ pub fn persian_nano_model_dir() -> anyhow::Result<PathBuf> {
     pinned_dir(&PERSIAN_NANO)
 }
 
-/// The Persian Nano model directory, checked file by file.
+/// The Persian Nano model directory, checked file by file: the current
+/// version, else an installed first version. The error names the current one.
 pub fn persian_nano_model_dir_checked() -> anyhow::Result<PathBuf> {
-    pinned_dir_checked(&PERSIAN_NANO)
+    newest_dir(
+        pinned_dir_checked(&PERSIAN_NANO),
+        pinned_dir_checked(&PERSIAN_NANO_PREVIOUS),
+    )
+}
+
+fn newest_dir(
+    current: anyhow::Result<PathBuf>,
+    previous: anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    current.or_else(|err| previous.map_err(|_| err))
+}
+
+/// [`persian_nano_model_dir_checked`] for loading: says when the result will
+/// come from the less accurate first version.
+pub(crate) fn persian_nano_load_dir() -> anyhow::Result<PathBuf> {
+    let dir = persian_nano_model_dir_checked()?;
+    if dir != persian_nano_model_dir()? {
+        eprintln!(
+            "warning: fallback: true; the current Persian Nano is not downloaded, using the less accurate first version. Run \"dictate download {}\" (about {} MB).",
+            PERSIAN_NANO.download_flag,
+            pinned_size(&PERSIAN_NANO) / MB
+        );
+    }
+    Ok(dir)
+}
+
+/// [`persian_nano_load_dir`] for the model the settings name. They may have
+/// named the removed Persian 2B, so an installed copy of it stands in until
+/// Persian Nano is downloaded. Commands that ask for Persian Nano by name
+/// never get 2B.
+pub(crate) fn configured_persian_nano_dir() -> anyhow::Result<PathBuf> {
+    persian_nano_load_dir().or_else(|err| {
+        let dir = pinned_dir_checked(&PERSIAN_2B).map_err(|_| err)?;
+        eprintln!(
+            "warning: fallback: true; Persian Nano is not downloaded, using the installed Persian 2B. Run \"dictate download {}\" (about {} MB).",
+            PERSIAN_NANO.download_flag,
+            pinned_size(&PERSIAN_NANO) / MB
+        );
+        Ok(dir)
+    })
+}
+
+/// Only models that the current Persian Nano replaces are installed, so it
+/// should be downloaded.
+pub(crate) fn persian_nano_update_pending() -> bool {
+    pinned_dir_checked(&PERSIAN_NANO).is_err()
+        && (pinned_dir_checked(&PERSIAN_NANO_PREVIOUS).is_ok()
+            || pinned_dir_checked(&PERSIAN_2B).is_ok())
+}
+
+/// Delete the first Persian Nano and Persian 2B once the current Persian Nano
+/// is complete. Returns the labels of the deleted models. Files Dictate did not
+/// download are kept.
+pub(crate) fn remove_replaced_persian_models() -> anyhow::Result<Vec<&'static str>> {
+    let mut removed = Vec::new();
+    if pinned_dir_checked(&PERSIAN_NANO).is_err() {
+        return Ok(removed);
+    }
+    for model in [&PERSIAN_NANO_PREVIOUS, &PERSIAN_2B] {
+        if remove_pinned_files(&pinned_dir(model)?, model)? {
+            removed.push(model.label);
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_pinned_files(dir: &Path, model: &PinnedModel) -> anyhow::Result<bool> {
+    let mut removed = false;
+    for (remote, _) in model.files {
+        let path = dir.join(local_file_name(remote));
+        if path.is_file() {
+            fs::remove_file(&path)
+                .with_context(|| format!("Could not delete {}", path.display()))?;
+            removed = true;
+        }
+    }
+    if removed && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none()) {
+        fs::remove_dir(dir).with_context(|| format!("Could not delete {}", dir.display()))?;
+    }
+    Ok(removed)
 }
 
 pub fn download_persian_nano() -> anyhow::Result<()> {
@@ -1299,7 +1387,6 @@ pub(crate) fn download_size(engine: &str) -> u64 {
         "whisper" => WHISPER_FILE_SIZE,
         "fluid" => FLUID_FILES.iter().map(|(_, size)| size).sum(),
         "fluid-pro" => FLUID_PRO_FILES.iter().map(|(_, size)| size).sum(),
-        "persian" => pinned_size(&PERSIAN),
         "persian-nano" => pinned_size(&PERSIAN_NANO),
         "buzz-english" => pinned_size(&BUZZ_ENGLISH),
         "buzz-persian" => pinned_size(&BUZZ_PERSIAN),
@@ -1583,6 +1670,49 @@ mod tests {
             moonshine_runtime_dir_with(Some("".into()), model).unwrap(),
             PathBuf::from("/data/models/moonshine-runtime-0.1.5")
         );
+    }
+
+    #[test]
+    fn persian_nano_prefers_the_current_version_and_falls_back_to_the_first() {
+        let ok = |name: &str| Ok(PathBuf::from(name));
+        let missing = |name: &str| Err(anyhow::anyhow!("{name} is missing"));
+        assert_eq!(newest_dir(ok("v2"), ok("v1")).unwrap(), Path::new("v2"));
+        assert_eq!(
+            newest_dir(ok("v2"), missing("v1")).unwrap(),
+            Path::new("v2")
+        );
+        assert_eq!(
+            newest_dir(missing("v2"), ok("v1")).unwrap(),
+            Path::new("v1")
+        );
+        // With neither installed, the error asks for the current version.
+        let err = newest_dir(missing("v2"), missing("v1")).unwrap_err();
+        assert_eq!(err.to_string(), "v2 is missing");
+        // Separate folders: downloading one never breaks the other.
+        assert_ne!(PERSIAN_NANO.dir_name, PERSIAN_NANO_PREVIOUS.dir_name);
+        assert_ne!(PERSIAN_NANO.revision, PERSIAN_NANO_PREVIOUS.revision);
+    }
+
+    #[test]
+    fn removing_a_pinned_model_keeps_unknown_files() {
+        let dir = fresh_dir("remove-pinned");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!remove_pinned_files(&dir, &PERSIAN_NANO_PREVIOUS).unwrap());
+        assert!(dir.exists(), "nothing to delete, so the folder stays");
+        for (remote, _) in PERSIAN_NANO_PREVIOUS.files {
+            fs::write(dir.join(local_file_name(remote)), "x").unwrap();
+        }
+        fs::write(dir.join("notes.txt"), "mine").unwrap();
+        assert!(remove_pinned_files(&dir, &PERSIAN_NANO_PREVIOUS).unwrap());
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+        fs::remove_file(dir.join("notes.txt")).unwrap();
+        fs::write(dir.join("dictate.json"), "x").unwrap();
+        assert!(remove_pinned_files(&dir, &PERSIAN_NANO_PREVIOUS).unwrap());
+        assert!(!dir.exists(), "an emptied folder goes too");
     }
 
     #[test]

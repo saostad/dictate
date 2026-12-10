@@ -34,7 +34,6 @@ pub(crate) enum ModelChoice {
     Nemotron,
     Moonshine,
     FluidPro,
-    Persian,
     PersianNano,
     BuzzEnglish,
     BuzzPersian,
@@ -48,7 +47,6 @@ impl ModelChoice {
             Self::Whisper => "whisper",
             Self::Nemotron => "nemotron",
             Self::Moonshine => "moonshine",
-            Self::Persian => "persian",
             Self::PersianNano => "persian-nano",
             Self::BuzzEnglish => "buzz-english",
             Self::BuzzPersian => "buzz-persian",
@@ -62,7 +60,6 @@ impl ModelChoice {
             Self::Whisper => SpeechModel::Whisper.display_name(),
             Self::Nemotron => "Nemotron Streaming",
             Self::Moonshine => "Moonshine Tiny Streaming",
-            Self::Persian => SpeechModel::Persian.display_name(),
             Self::PersianNano => SpeechModel::PersianNano.display_name(),
             Self::BuzzEnglish => SpeechModel::BuzzEnglish.display_name(),
             Self::BuzzPersian => SpeechModel::BuzzPersian.display_name(),
@@ -70,7 +67,7 @@ impl ModelChoice {
     }
     pub(crate) const fn menu_group(self) -> &'static str {
         match self {
-            Self::Persian | Self::PersianNano | Self::BuzzPersian => "Persian models",
+            Self::PersianNano | Self::BuzzPersian => "Persian models",
             _ => "English models",
         }
     }
@@ -83,8 +80,7 @@ impl ModelChoice {
             Self::Nemotron => "900 MB",
             Self::Moonshine => "62 MB including runtime",
             Self::FluidPro => "801 MB",
-            Self::Persian => "2.9 GB",
-            Self::PersianNano => "640 MB",
+            Self::PersianNano => "660 MB",
             Self::BuzzEnglish | Self::BuzzPersian => "1.65 GB",
         }
     }
@@ -96,7 +92,6 @@ impl ModelChoice {
             "whisper" => Some(Self::Whisper),
             "nemotron" => Some(Self::Nemotron),
             "moonshine" => Some(Self::Moonshine),
-            "persian" => Some(Self::Persian),
             "persian-nano" => Some(Self::PersianNano),
             "buzz-english" => Some(Self::BuzzEnglish),
             "buzz-persian" => Some(Self::BuzzPersian),
@@ -109,7 +104,6 @@ impl ModelChoice {
             Self::Fluid => Some(SpeechModel::Fluid),
             Self::FluidPro => Some(SpeechModel::FluidPro),
             Self::Whisper => Some(SpeechModel::Whisper),
-            Self::Persian => Some(SpeechModel::Persian),
             Self::PersianNano => Some(SpeechModel::PersianNano),
             Self::BuzzEnglish => Some(SpeechModel::BuzzEnglish),
             Self::BuzzPersian => Some(SpeechModel::BuzzPersian),
@@ -174,7 +168,6 @@ impl Selection {
                 SpeechModel::Fluid => ModelChoice::Fluid,
                 SpeechModel::FluidPro => ModelChoice::FluidPro,
                 SpeechModel::Whisper => ModelChoice::Whisper,
-                SpeechModel::Persian => ModelChoice::Persian,
                 SpeechModel::PersianNano => ModelChoice::PersianNano,
                 SpeechModel::BuzzEnglish => ModelChoice::BuzzEnglish,
                 SpeechModel::BuzzPersian => ModelChoice::BuzzPersian,
@@ -217,7 +210,6 @@ mod tests {
             ModelChoice::Whisper,
             ModelChoice::Nemotron,
             ModelChoice::Moonshine,
-            ModelChoice::Persian,
             ModelChoice::PersianNano,
             ModelChoice::BuzzEnglish,
             ModelChoice::BuzzPersian,

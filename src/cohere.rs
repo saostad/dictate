@@ -1,7 +1,7 @@
 //! Cohere Transcribe 2.0 Persian: the Persian (Farsi) Whole/Pauses models.
 //!
-//! Both sizes (2B and Nano) are encoder-decoder transformers exported to two
-//! INT8 ONNX graphs. The encoder turns normalized log-mel features (the same
+//! Nano (and the removed 2B) are encoder-decoder transformers with an INT8
+//! ONNX encoder. The encoder turns normalized log-mel features (the same
 //! Parakeet-style front end Fluid uses, see [`crate::fluid::log_mel`]) into
 //! hidden states; the decoder is run greedily from a fixed task prompt
 //! (`<|startoftranscript|> <|pnc|> <|verbatim|> <|fa|>` and friends) until
@@ -9,6 +9,11 @@
 //! feature settings, long-audio chunking and the decode budget) is read from
 //! the model's `dictate.json`, written by the export script that produced the
 //! graphs, so a new export needs no code change here.
+//!
+//! The decoder comes in two layouts (see [`Decoder`]), told apart by the files
+//! in the model folder. Nano's second version has a cached decoder and is cut
+//! at pauses with the voice detector (see [`pause_ranges`]): given several
+//! sentences at once it skips whole sentences, and for silence it invents one.
 //!
 //! The decoder has no word timestamps, so like Whisper it reports streaming
 //! pieces decoded on their own (disjoint) and never exposes word times.
@@ -18,9 +23,78 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use parakeet_rs::ort::session::Session;
-use parakeet_rs::ort::value::Tensor;
+use parakeet_rs::ort::value::{DynValue, Tensor};
 
 use crate::fluid::{MelSettings, NpyF32, log_mel};
+use crate::segment::{SPEECH_END_PROB, SPEECH_START_PROB, Scorer};
+use crate::vad::{FRAME_LEN, Vad};
+
+/// The cached decoder's graphs. Their presence selects [`Decoder::Cached`].
+const CROSS_FILE: &str = "decoder_cross_fp16.onnx";
+const CACHED_FILE: &str = "decoder_cached_fp16.onnx";
+
+/// Where a recording is cut for the cached Nano, in seconds. The defaults were
+/// measured on held-out Persian recordings; `pause_split` in `dictate.json`
+/// overrides any of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PauseSplit {
+    /// Speech a piece needs before it may end at a pause.
+    min_speech_before_s: f64,
+    /// Speech that must remain after a cut.
+    min_speech_after_s: f64,
+    /// Shortest silence that counts as a pause.
+    min_pause_s: f64,
+    /// Longest piece; without a pause the cut is forced before this length.
+    max_piece_s: f64,
+    /// How far back from `max_piece_s` a forced cut looks for a quiet moment.
+    quiet_search_s: f64,
+    /// Pieces with less speech than this are silence and are not decoded.
+    min_speech_s: f64,
+}
+
+impl Default for PauseSplit {
+    fn default() -> Self {
+        Self {
+            min_speech_before_s: 4.0,
+            min_speech_after_s: 2.0,
+            min_pause_s: 0.3,
+            max_piece_s: 20.0,
+            quiet_search_s: 8.0,
+            min_speech_s: 0.1,
+        }
+    }
+}
+
+impl PauseSplit {
+    fn from_json(value: Option<&serde_json::Value>) -> anyhow::Result<Self> {
+        let mut split = Self::default();
+        let Some(value) = value else {
+            return Ok(split);
+        };
+        let fields = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("dictate.json \"pause_split\" must be an object"))?;
+        for (key, value) in fields {
+            let target = match key.as_str() {
+                "min_speech_before_s" => &mut split.min_speech_before_s,
+                "min_speech_after_s" => &mut split.min_speech_after_s,
+                "min_pause_s" => &mut split.min_pause_s,
+                "max_piece_s" => &mut split.max_piece_s,
+                "quiet_search_s" => &mut split.quiet_search_s,
+                "min_speech_s" => &mut split.min_speech_s,
+                _ => bail!("dictate.json has an unknown setting \"pause_split.{key}\""),
+            };
+            *target = value.as_f64().filter(|s| *s > 0.0).ok_or_else(|| {
+                anyhow::anyhow!("dictate.json \"pause_split.{key}\" must be a number above 0")
+            })?;
+        }
+        anyhow::ensure!(
+            split.max_piece_s > split.quiet_search_s && split.quiet_search_s >= 1.0,
+            "dictate.json needs pause_split.max_piece_s > quiet_search_s >= 1"
+        );
+        Ok(split)
+    }
+}
 
 /// The model settings in `dictate.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +111,7 @@ pub(crate) struct Meta {
     pub(crate) encoder_output: String,
     pub(crate) decoder_inputs: [String; 2],
     pub(crate) decoder_output: String,
+    pub(crate) pause_split: PauseSplit,
 }
 
 impl Meta {
@@ -125,6 +200,7 @@ impl Meta {
             encoder_output,
             decoder_inputs,
             decoder_output,
+            pause_split: PauseSplit::from_json(value.get("pause_split"))?,
         };
         anyhow::ensure!(
             meta.max_audio_clip_s > meta.overlap_chunk_second && meta.overlap_chunk_second >= 0.0,
@@ -225,6 +301,55 @@ fn parse_piece(piece: &str) -> Piece {
         .map_or_else(|| Piece::Text(piece.to_string()), Piece::Byte)
 }
 
+/// The decoder graphs of one model folder.
+enum Decoder {
+    /// One INT8 graph fed the whole sequence at every step (2B, first Nano).
+    Plain(Session),
+    /// Nano's second version, with weights stored as float16: `cross` runs once
+    /// per piece, `step` once per token on the new token only. `vad` finds the
+    /// pauses and skips silence.
+    Cached {
+        cross: Session,
+        step: Session,
+        /// `past` before the first step: `[2 * layers, heads, 0, head size]`.
+        empty_past: [usize; 4],
+        vad: Box<Vad>,
+    },
+}
+
+impl Decoder {
+    fn load(dir: &Path, threads: usize) -> anyhow::Result<Self> {
+        let env = crate::asr::shared_environment()?;
+        let open = |name: &str| crate::fluid::open_session(&env, &dir.join(name), threads);
+        if !dir.join(CACHED_FILE).is_file() {
+            return Ok(Self::Plain(open("decoder_int8.onnx")?));
+        }
+        let step = open(CACHED_FILE)?;
+        let shape: Vec<i64> = step
+            .inputs()
+            .iter()
+            .find(|input| input.name() == "past")
+            .and_then(|input| input.dtype().tensor_shape())
+            .map(|shape| shape.to_vec())
+            .unwrap_or_default();
+        let [states, heads, _, head_size] = shape[..] else {
+            bail!("{CACHED_FILE} has no 4-dimensional \"past\" input (found {shape:?})");
+        };
+        if states <= 0 || heads <= 0 || head_size <= 0 {
+            bail!("{CACHED_FILE} has a \"past\" input of unknown size ({shape:?})");
+        }
+        Ok(Self::Cached {
+            cross: open(CROSS_FILE)?,
+            step,
+            empty_past: [states as usize, heads as usize, 0, head_size as usize],
+            vad: Box::new(
+                Vad::load_default()
+                    .context("Persian Nano needs the voice detector to find pauses")?,
+            ),
+        })
+    }
+}
+
 /// One Cohere Transcribe Persian model: encoder and decoder sessions plus the
 /// tokenizer, mel filters and settings.
 pub struct CohereModel {
@@ -232,7 +357,7 @@ pub struct CohereModel {
     filters: NpyF32,
     tokenizer: Tokenizer,
     encoder: Session,
-    decoder: Session,
+    decoder: Decoder,
 }
 
 impl CohereModel {
@@ -251,7 +376,7 @@ impl CohereModel {
         let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
         let env = crate::asr::shared_environment()?;
         let encoder = crate::fluid::open_session(&env, &dir.join("encoder_int8.onnx"), threads)?;
-        let decoder = crate::fluid::open_session(&env, &dir.join("decoder_int8.onnx"), threads)?;
+        let decoder = Decoder::load(dir, threads)?;
         Ok(Self {
             meta,
             filters,
@@ -263,13 +388,25 @@ impl CohereModel {
 
     /// Transcribe 16 kHz mono audio. Very short audio yields `""`; audio
     /// longer than one pass is cut at quiet points and the pieces joined with
-    /// spaces, exactly like the reference processor.
+    /// spaces, exactly like the reference processor. The cached Nano is cut at
+    /// pauses instead, and silence yields `""`.
     pub fn transcribe(&mut self, samples: &[f32]) -> anyhow::Result<String> {
         if samples.len() < self.meta.mel.hop_length * 2 {
             return Ok(String::new());
         }
+        let ranges = match &mut self.decoder {
+            Decoder::Plain(_) => split_points(samples, &self.meta),
+            Decoder::Cached { vad, .. } => {
+                vad.reset();
+                pause_ranges(
+                    &speech_probs(vad.as_mut(), samples)?,
+                    samples.len(),
+                    &self.meta,
+                )
+            }
+        };
         let mut parts = Vec::new();
-        for (start, end) in split_points(samples, &self.meta) {
+        for (start, end) in ranges {
             let text = self.transcribe_pass(&samples[start..end])?;
             let text = text.trim();
             if !text.is_empty() {
@@ -286,56 +423,204 @@ impl CohereModel {
         let (features, mask, frames) = log_mel(samples, &self.meta.mel, &self.filters)?;
         let mels = self.meta.mel.num_mel_bins;
         let [features_name, mask_name] = &self.meta.encoder_inputs;
-        let outputs = self.encoder.run(parakeet_rs::ort::inputs![
+        let mut outputs = self.encoder.run(parakeet_rs::ort::inputs![
             features_name.as_str() => Tensor::from_array(([1usize, frames, mels], features))?,
             mask_name.as_str() => Tensor::from_array(([1usize, frames], mask))?,
         ])?;
-        let (shape, hidden) = outputs[self.meta.encoder_output.as_str()]
-            .try_extract_tensor::<f32>()
+        let hidden = outputs
+            .remove(self.meta.encoder_output.as_str())
             .context("encoder returned no hidden states")?;
-        let shape = shape.as_ref();
-        if shape.len() != 3 || shape[0] != 1 {
-            bail!("encoder returned hidden states of shape {shape:?}, expected [1, S, D]");
-        }
-        let hidden_shape = [1usize, shape[1] as usize, shape[2] as usize];
-        let hidden = hidden.to_vec();
         drop(outputs);
-        let generated = self.greedy_decode(&hidden, hidden_shape)?;
+        let generated = match &mut self.decoder {
+            Decoder::Plain(decoder) => decode_plain(decoder, &self.meta, &hidden)?,
+            Decoder::Cached {
+                cross,
+                step,
+                empty_past,
+                ..
+            } => decode_cached(cross, step, *empty_past, &self.meta, hidden)?,
+        };
         Ok(self.tokenizer.decode(&generated))
     }
+}
 
-    /// Greedy decoding from the task prompt until EOS or the token budget.
-    /// The graph has no KV cache, so every step feeds the whole sequence.
-    fn greedy_decode(&mut self, hidden: &[f32], shape: [usize; 3]) -> anyhow::Result<Vec<u32>> {
-        let mut ids = self.meta.prompt_ids.clone();
-        let mut generated = Vec::new();
-        let [ids_name, hidden_name] = &self.meta.decoder_inputs;
-        for _ in 0..self.meta.max_new_tokens {
-            let outputs = self.decoder.run(parakeet_rs::ort::inputs![
-                ids_name.as_str() => Tensor::from_array(([1usize, ids.len()], ids.clone()))?,
-                hidden_name.as_str() => Tensor::from_array((shape, hidden.to_vec()))?,
-            ])?;
-            let (logits_shape, logits) = outputs[self.meta.decoder_output.as_str()]
-                .try_extract_tensor::<f32>()
-                .context("decoder returned no logits")?;
-            let logits_shape = logits_shape.as_ref();
-            let vocab = *logits_shape.last().unwrap_or(&0) as usize;
-            if logits_shape.len() != 3 || vocab == 0 || logits.len() < vocab {
-                bail!("decoder returned logits of shape {logits_shape:?}, expected [1, L, V]");
-            }
-            let next = argmax(&logits[logits.len() - vocab..]) as u32;
-            if next == self.meta.eos_token_id {
-                return Ok(generated);
-            }
-            generated.push(next);
-            ids.push(i64::from(next));
+/// Greedy decoding from the task prompt until EOS or the token budget. The
+/// graph has no cache, so every step feeds the whole sequence.
+fn decode_plain(decoder: &mut Session, meta: &Meta, hidden: &DynValue) -> anyhow::Result<Vec<u32>> {
+    let mut ids = meta.prompt_ids.clone();
+    let mut generated = Vec::new();
+    let [ids_name, hidden_name] = &meta.decoder_inputs;
+    for _ in 0..meta.max_new_tokens {
+        let outputs = decoder.run(parakeet_rs::ort::inputs![
+            ids_name.as_str() => Tensor::from_array(([1usize, ids.len()], ids.clone()))?,
+            hidden_name.as_str() => hidden,
+        ])?;
+        let next = best_token(&outputs[meta.decoder_output.as_str()])?;
+        if next == meta.eos_token_id {
+            return Ok(generated);
         }
-        eprintln!(
-            "warning: Persian decoder hit its {}-token budget without an end-of-text token; the text may be cut short",
-            self.meta.max_new_tokens
-        );
-        Ok(generated)
+        generated.push(next);
+        ids.push(i64::from(next));
     }
+    warn_budget(meta);
+    Ok(generated)
+}
+
+/// The same greedy decoding with a cache: the prompt goes in as one step, then
+/// one token per step.
+fn decode_cached(
+    cross: &mut Session,
+    step: &mut Session,
+    empty_past: [usize; 4],
+    meta: &Meta,
+    hidden: DynValue,
+) -> anyhow::Result<Vec<u32>> {
+    let cross = cross
+        .run(parakeet_rs::ort::inputs!["encoder_hidden_states" => hidden])?
+        .remove("cross")
+        .context("decoder returned no cross-attention states")?;
+    let mut past: DynValue = Tensor::from_array((empty_past, Vec::<f32>::new()))?.into_dyn();
+    let mut feed = meta.prompt_ids.clone();
+    let mut generated = Vec::new();
+    for _ in 0..meta.max_new_tokens {
+        let mut outputs = step.run(parakeet_rs::ort::inputs![
+            "decoder_input_ids" => Tensor::from_array(([1usize, feed.len()], feed))?,
+            "past" => past,
+            "cross" => &cross,
+        ])?;
+        let next = best_token(&outputs["logits"])?;
+        if next == meta.eos_token_id {
+            return Ok(generated);
+        }
+        past = outputs
+            .remove("present")
+            .context("decoder returned no cache")?;
+        generated.push(next);
+        feed = vec![i64::from(next)];
+    }
+    warn_budget(meta);
+    Ok(generated)
+}
+
+/// The most likely next token: the argmax of the last position's logits.
+fn best_token(logits: &DynValue) -> anyhow::Result<u32> {
+    let (shape, logits) = logits
+        .try_extract_tensor::<f32>()
+        .context("decoder returned no logits")?;
+    let shape = shape.as_ref();
+    let vocab = *shape.last().unwrap_or(&0) as usize;
+    if shape.len() != 3 || vocab == 0 || logits.len() < vocab {
+        bail!("decoder returned logits of shape {shape:?}, expected [1, L, V]");
+    }
+    Ok(argmax(&logits[logits.len() - vocab..]) as u32)
+}
+
+fn warn_budget(meta: &Meta) {
+    eprintln!(
+        "warning: Persian decoder hit its {}-token budget without an end-of-text token; the text may be cut short",
+        meta.max_new_tokens
+    );
+}
+
+/// Speech probability of every complete detector frame.
+fn speech_probs<S: Scorer>(scorer: &mut S, samples: &[f32]) -> anyhow::Result<Vec<f32>> {
+    let (frames, _partial) = samples.as_chunks::<FRAME_LEN>();
+    frames.iter().map(|frame| scorer.prob(frame)).collect()
+}
+
+/// Frames of a forced cut's quiet moment: 4 x 32 ms.
+const QUIET_FRAMES: usize = 4;
+
+/// `(start, end)` sample ranges to decode, cut at pauses. Each cut takes the
+/// longest pause within `max_piece_s` that leaves enough speech on both sides;
+/// without one, a longer rest is cut at its quietest moment. Ranges without
+/// speech are left out, so silence gives no ranges at all.
+fn pause_ranges(probs: &[f32], total: usize, meta: &Meta) -> Vec<(usize, usize)> {
+    let split = &meta.pause_split;
+    let frames = probs.len();
+    let count = |seconds: f64| -> usize {
+        (seconds * meta.sampling_rate as f64 / FRAME_LEN as f64).ceil() as usize
+    };
+    let (before, after, pause) = (
+        count(split.min_speech_before_s),
+        count(split.min_speech_after_s),
+        count(split.min_pause_s),
+    );
+    let (longest_piece, search) = (count(split.max_piece_s), count(split.quiet_search_s));
+
+    // Speech frames before each frame, and the pauses as (length, middle).
+    let mut spoken = Vec::with_capacity(frames + 1);
+    spoken.push(0usize);
+    let mut pauses = Vec::new();
+    let mut silent_from = None;
+    let mut speaking = false;
+    for (index, prob) in probs.iter().enumerate() {
+        speaking = *prob
+            >= if speaking {
+                SPEECH_END_PROB
+            } else {
+                SPEECH_START_PROB
+            };
+        spoken.push(spoken[index] + usize::from(speaking));
+        if !speaking {
+            silent_from.get_or_insert(index);
+        } else if let Some(start) = silent_from.take()
+            && index - start >= pause
+        {
+            pauses.push((index - start, (start + index) / 2));
+        }
+    }
+
+    let mut cuts = vec![0];
+    let mut start = 0;
+    loop {
+        let best = pauses
+            .iter()
+            .filter(|(_, middle)| {
+                *middle > start
+                    && *middle <= start + longest_piece
+                    && spoken[*middle] - spoken[start] >= before
+                    && spoken[frames] - spoken[*middle] >= after
+            })
+            .max_by_key(|(length, middle)| (*length, std::cmp::Reverse(*middle)));
+        start = match best {
+            Some((_, middle)) => *middle,
+            None if frames - start <= longest_piece => break,
+            None => {
+                let end = start + longest_piece;
+                quietest_frame(probs, end - search, end)
+            }
+        };
+        cuts.push(start);
+    }
+    cuts.push(frames);
+
+    let needed = count(split.min_speech_s).max(1);
+    cuts.windows(2)
+        .filter(|cut| spoken[cut[1]] - spoken[cut[0]] >= needed)
+        .map(|cut| {
+            let end = if cut[1] == frames {
+                total
+            } else {
+                cut[1] * FRAME_LEN
+            };
+            (cut[0] * FRAME_LEN, end)
+        })
+        .collect()
+}
+
+/// Middle of the [`QUIET_FRAMES`] frames in `start..end` least like speech.
+fn quietest_frame(probs: &[f32], start: usize, end: usize) -> usize {
+    let mut best = start;
+    let mut best_sum = f32::INFINITY;
+    for (offset, window) in probs[start..end].windows(QUIET_FRAMES).enumerate() {
+        let sum = window.iter().sum::<f32>();
+        if sum < best_sum {
+            best_sum = sum;
+            best = start + offset;
+        }
+    }
+    best + QUIET_FRAMES / 2
 }
 
 /// `(start, end)` sample ranges for one recording: one range up to
@@ -480,6 +765,104 @@ mod tests {
             assert!(Meta::from_json(&broken).is_err(), "accepted {to}");
         }
         assert!(Meta::from_json("{}").is_err());
+    }
+
+    #[test]
+    fn pause_split_settings_are_optional_and_checked() {
+        let with = |json: &str| {
+            Meta::from_json(&META.replacen('{', &format!("{{\"pause_split\": {json},"), 1))
+        };
+        assert_eq!(
+            Meta::from_json(META).unwrap().pause_split,
+            PauseSplit::default()
+        );
+        let changed = with(r#"{"max_piece_s": 15}"#).unwrap().pause_split;
+        assert_eq!(changed.max_piece_s, 15.0);
+        assert_eq!(changed.min_pause_s, PauseSplit::default().min_pause_s);
+        for bad in [
+            "3",
+            r#"{"min_pause_s": 0}"#,
+            r#"{"min_pause_s": "long"}"#,
+            r#"{"typo_s": 1}"#,
+            r#"{"max_piece_s": 5}"#,
+        ] {
+            assert!(with(bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    /// Probabilities for (seconds, probability) stretches.
+    fn probs(parts: &[(f64, f32)]) -> Vec<f32> {
+        parts
+            .iter()
+            .flat_map(|(seconds, prob)| {
+                std::iter::repeat_n(*prob, (seconds * 16_000.0 / FRAME_LEN as f64) as usize)
+            })
+            .collect()
+    }
+
+    /// Ranges in seconds for those probabilities.
+    fn ranges(parts: &[(f64, f32)]) -> Vec<(f64, f64)> {
+        let probs = probs(parts);
+        let meta = Meta::from_json(META).unwrap();
+        pause_ranges(&probs, probs.len() * FRAME_LEN, &meta)
+            .into_iter()
+            .map(|(start, end)| (start as f64 / 16_000.0, end as f64 / 16_000.0))
+            .collect()
+    }
+
+    fn assert_close(got: &[(f64, f64)], want: &[(f64, f64)]) {
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (got, want) in got.iter().zip(want) {
+            assert!(
+                (got.0 - want.0).abs() < 0.15 && (got.1 - want.1).abs() < 0.15,
+                "{got:?} vs {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pauses_between_sentences_become_cuts() {
+        assert_close(
+            &ranges(&[(5.0, 0.9), (0.6, 0.1), (6.0, 0.9), (0.6, 0.1), (5.0, 0.9)]),
+            &[(0.0, 5.3), (5.3, 11.9), (11.9, 17.2)],
+        );
+        // Too little speech on either side keeps the pause inside the piece.
+        assert_eq!(ranges(&[(2.0, 0.9), (0.6, 0.1), (5.0, 0.9)]).len(), 1);
+        assert_eq!(ranges(&[(5.0, 0.9), (0.6, 0.1), (1.0, 0.9)]).len(), 1);
+        // A breath is not a pause.
+        assert_eq!(ranges(&[(5.0, 0.9), (0.2, 0.1), (5.0, 0.9)]).len(), 1);
+    }
+
+    #[test]
+    fn silence_is_never_decoded() {
+        assert!(ranges(&[(30.0, 0.1)]).is_empty());
+        assert!(ranges(&[(3.0, 0.1), (0.064, 0.9), (3.0, 0.1)]).is_empty());
+        // A long silent ending does not become a piece of its own.
+        let got = ranges(&[(8.0, 0.9), (40.0, 0.1)]);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].0 == 0.0 && got[0].1 >= 8.0, "{got:?}");
+        // One short word is still decoded.
+        assert_eq!(ranges(&[(0.3, 0.1), (0.3, 0.9), (0.3, 0.1)]).len(), 1);
+    }
+
+    #[test]
+    fn speech_without_pauses_is_cut_at_its_quietest_moment() {
+        let got = ranges(&[(15.0, 0.9), (0.15, 0.6), (20.0, 0.9)]);
+        assert!(
+            got.iter().all(|(start, end)| end - start <= 20.1),
+            "{got:?}"
+        );
+        assert!((got[0].1 - 15.07).abs() < 0.1, "{got:?}");
+        assert!(got.windows(2).all(|pair| pair[0].1 == pair[1].0));
+    }
+
+    #[test]
+    fn audio_after_the_last_full_frame_is_kept() {
+        let meta = Meta::from_json(META).unwrap();
+        let probs = probs(&[(1.0, 0.9)]);
+        let total = probs.len() * FRAME_LEN + 100;
+        assert_eq!(pause_ranges(&probs, total, &meta), vec![(0, total)]);
+        assert!(pause_ranges(&[], 100, &meta).is_empty());
     }
 
     #[test]

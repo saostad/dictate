@@ -458,7 +458,7 @@ impl Asr {
         })
     }
 
-    /// Load a Cohere Transcribe Persian model (2B or Nano) from `dir`.
+    /// Load a Cohere Transcribe Persian model from `dir`.
     pub fn load_cohere(dir: &Path) -> anyhow::Result<Self> {
         Self::load_cohere_with_threads(dir, intra_threads())
     }
@@ -508,9 +508,8 @@ impl Asr {
             SpeechModel::Fluid => Self::load_fluid(&crate::model::fluid_model_dir_checked()?),
             SpeechModel::FluidPro => Self::load(&crate::model::fluid_pro_model_dir_checked()?),
             SpeechModel::Whisper => Self::load_whisper(&crate::model::whisper_model_dir_checked()?),
-            SpeechModel::Persian => Self::load_cohere(&crate::model::persian_model_dir_checked()?),
             SpeechModel::PersianNano => {
-                Self::load_cohere(&crate::model::persian_nano_model_dir_checked()?)
+                Self::load_cohere(&crate::model::configured_persian_nano_dir()?)
             }
             SpeechModel::BuzzEnglish => {
                 Self::load_buzz(&crate::model::buzz_english_model_dir_checked()?)

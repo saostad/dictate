@@ -47,7 +47,7 @@ pub(crate) const MODE_OPTIONS: [(Mode, &str, &str); 3] = [
 ];
 
 /// All speech models offered on the page, with a radio label and choice guidance.
-pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
+pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 9] = [
     (
         SpeechModel::Parakeet,
         SpeechModel::Parakeet.display_name(),
@@ -84,19 +84,14 @@ pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
         "Whisper-large-v3 tuned for English; often lowercase without punctuation, large download and slow on CPUs.",
     ),
     (
-        SpeechModel::Persian,
-        SpeechModel::Persian.display_name(),
-        "Persian (Farsi) dictation with the best accuracy; large download and slower on older CPUs.",
-    ),
-    (
         SpeechModel::PersianNano,
         SpeechModel::PersianNano.display_name(),
-        "Faster, lighter Persian (Farsi) dictation with slightly lower accuracy.",
+        "Recommended for Persian (Farsi): the fastest and smallest Persian model.",
     ),
     (
         SpeechModel::BuzzPersian,
         SpeechModel::BuzzPersian.display_name(),
-        "Whisper-large-v3 tuned for Persian (Farsi); most accurate in our Persian check, but no punctuation and slow on CPUs.",
+        "Whisper-large-v3 tuned for Persian (Farsi); no punctuation and slow on CPUs.",
     ),
 ];
 
@@ -1387,8 +1382,7 @@ mod tests {
             "Fluid Speech Pro (~801 MB)",
             "BuzzASR English (~1.65 GB)",
             "Persian models",
-            "Persian 2B (Cohere Transcribe) (~2.9 GB)",
-            "Persian Nano (Cohere Transcribe) (~640 MB)",
+            "Persian Nano (Cohere Transcribe) (~660 MB)",
             "BuzzASR Persian (~1.65 GB)",
         ];
         let rendered: Vec<_> = labels
@@ -1425,7 +1419,7 @@ mod tests {
         assert_eq!(tray_models, page_models);
         let nano = text
             .iter()
-            .find(|t| t.galley.text() == expected[10])
+            .find(|t| t.galley.text() == expected[9])
             .unwrap();
         let pos = nano.pos + nano.galley.size() / 2.0;
         for pressed in [true, false] {
@@ -1468,7 +1462,6 @@ mod tests {
                 SpeechModel::Moonshine,
                 SpeechModel::FluidPro,
                 SpeechModel::BuzzEnglish,
-                SpeechModel::Persian,
                 SpeechModel::PersianNano,
                 SpeechModel::BuzzPersian,
             ]
