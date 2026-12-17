@@ -13,6 +13,29 @@ use crate::daemon::{Command, State};
 /// Hotkey used when `DICTATE_HOTKEY` is unset or empty.
 pub(crate) const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
 
+/// Persian shortcut on macOS, out of the way of the system's
+/// Control+Option+Space input-source shortcut.
+const MAC_DEFAULT_PERSIAN_HOTKEY: &str = "Cmd+Shift+Space";
+/// Persian shortcut on Windows and Linux.
+const OTHER_DEFAULT_PERSIAN_HOTKEY: &str = "Ctrl+Alt+Space";
+
+/// Settings value that turns a shortcut off.
+pub(crate) const SHORTCUT_OFF: &str = "off";
+
+/// The Persian shortcut used until you choose one.
+pub(crate) const fn default_persian_hotkey() -> &'static str {
+    if cfg!(target_os = "macos") {
+        MAC_DEFAULT_PERSIAN_HOTKEY
+    } else {
+        OTHER_DEFAULT_PERSIAN_HOTKEY
+    }
+}
+
+/// Whether a shortcut value means "no shortcut".
+pub(crate) fn is_off(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(SHORTCUT_OFF)
+}
+
 /// Shortcut presets on macOS: parser strings, labelled per OS at display time.
 const MAC_SHORTCUT_PRESETS: [&str; 5] = [
     "Ctrl+Shift+Space",

@@ -157,6 +157,9 @@ fn run() -> anyhow::Result<()> {
         "dictionary" => dictionary_cmd(rest),
         "autostart" => autostart_cmd(&rest[0]),
         "daemon" => run_daemon(!rest.is_empty()),
+        "toggle" | "start" if rest.first().is_some_and(|arg| arg == "--persian") => {
+            run_client(&format!("{command} persian"))
+        }
         "toggle" | "start" | "stop" | "cancel" | "status" | "settings" => run_client(command),
         #[cfg(target_os = "linux")]
         "shortcut" => {
@@ -345,7 +348,7 @@ pub(crate) fn is_app_bundle_executable(exe: &Path) -> bool {
 
 fn usage() -> &'static str {
     "Usage: dictate <command> [args]\n\nCommands:\n  download [--live | --fluid | --fluid-pro | --whisper | --moonshine | --persian-nano | --buzz-english | --buzz-persian]  Download the default speech model (about 660 MB), or only the model named by the flag\n  transcribe [ENGINE] [--format txt|json|srt|vtt] [-o FILE] <path | ->  Transcribe audio (see transcribe --help)\n  benchmark --engine <name> ...  Measure one local ASR engine and print raw JSON (see docs/model-benchmarks.md)\n  serve [FLAGS]          Headless HTTP transcription API (see serve --help)\n  listen                 Record from the microphone and print the text\n  mics                   List the microphones and the selected one\n  daemon [--background]  Run the dictation daemon (keeps the model loaded)
-  autostart on|off|status  Turn start-at-login on or off, or show the setting\n  toggle                 Start/stop recording via the daemon\n  start                  Start recording via the daemon\n  stop                   Stop recording and transcribe via the daemon\n  cancel                 Discard the recording via the daemon\n  status                 Show whether the daemon is recording\n  config [list|get|set|path|values]  Read or change settings (see config --help)\n  log [--open]           Print or open the daemon log\n  dictionary [list|path|edit|add|remove]  Word replacements applied before typing (see dictionary --help)\n  settings               Open the Settings window via the daemon\n  shortcut <shortcut>    Set the daemon hotkey (Linux only)\n  help, --help, -h       Show this help\n  version, --version, -V  Show the version\n\nRun dictate <command> --help (or -h) for command usage.\n\nExit codes: 0 success, 2 usage error, 1 runtime failure."
+  autostart on|off|status  Turn start-at-login on or off, or show the setting\n  toggle [--persian]     Start/stop English (or Persian) dictation via the daemon\n  start [--persian]      Start English (or Persian) dictation via the daemon\n  stop                   Stop recording and transcribe via the daemon\n  cancel                 Discard the recording via the daemon\n  status                 Show whether the daemon is recording\n  config [list|get|set|path|values]  Read or change settings (see config --help)\n  log [--open]           Print or open the daemon log\n  dictionary [list|path|edit|add|remove]  Word replacements applied before typing (see dictionary --help)\n  settings               Open the Settings window via the daemon\n  shortcut <shortcut>    Set the daemon hotkey (Linux only)\n  help, --help, -h       Show this help\n  version, --version, -V  Show the version\n\nRun dictate <command> --help (or -h) for command usage.\n\nExit codes: 0 success, 2 usage error, 1 runtime failure."
 }
 
 #[cfg(test)]

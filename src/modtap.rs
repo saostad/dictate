@@ -1,8 +1,8 @@
 //! Modifier-only shortcut listener for macOS: a listen-only CGEventTap.
 //!
 //! global-hotkey can't register shortcuts made of only modifier keys (like
-//! Command+Option), so on macOS a background thread watches one chord through
-//! a session event tap and reports presses to the daemon. The tap needs Input
+//! Command+Option), so on macOS a background thread watches one chord per
+//! language through a session event tap and reports presses to the daemon. The tap needs Input
 //! Monitoring permission; without it [`ModifierTap::start`] explains how to
 //! grant it.
 
@@ -18,12 +18,16 @@ use objc2_core_graphics::{
     CGEventTapProxy, CGEventType, CGPreflightListenEventAccess, CGRequestListenEventAccess,
 };
 
+use crate::config::Language;
 use crate::hotkey::{ChordEvent, ChordTracker, ModifierSet};
 
-/// The modifier-key listener: the watched chord (`None` watches nothing) plus
-/// the tap thread.
+/// The chord each language's shortcut uses (`None`: that language has no
+/// modifier-only shortcut), indexed by `Language as usize`.
+type Chords = [Option<ModifierSet>; 2];
+
+/// The modifier-key listener: the watched chords plus the tap thread.
 pub(crate) struct ModifierTap {
-    chord: Arc<Mutex<Option<ModifierSet>>>,
+    chords: Arc<Mutex<Chords>>,
     /// Held so the tap thread lives as long as the tap. Never read, hence
     /// the underscore.
     _thread: JoinHandle<()>,
@@ -32,17 +36,19 @@ pub(crate) struct ModifierTap {
 impl ModifierTap {
     /// Start the listener thread: a listen-only session tap for flags-changed
     /// and key-down events, reporting chord events to `on_event`.
-    pub(crate) fn start(on_event: impl Fn(ChordEvent) + Send + 'static) -> Result<Self, String> {
-        let chord = Arc::new(Mutex::new(None));
-        let thread_chord = Arc::clone(&chord);
+    pub(crate) fn start(
+        on_event: impl Fn(Language, ChordEvent) + Send + 'static,
+    ) -> Result<Self, String> {
+        let chords = Arc::new(Mutex::new([None; 2]));
+        let thread_chords = Arc::clone(&chords);
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("dictate-modtap".to_string())
-            .spawn(move || run_tap_thread(thread_chord, Box::new(on_event), ready_tx))
+            .spawn(move || run_tap_thread(thread_chords, Box::new(on_event), ready_tx))
             .map_err(|err| format!("Could not start the modifier-key listener: {err}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(Self {
-                chord,
+                chords,
                 _thread: thread,
             }),
             Ok(Err(message)) => Err(message),
@@ -53,12 +59,12 @@ impl ModifierTap {
         }
     }
 
-    /// Watch a new chord (`None` watches nothing). The tap thread adopts it
-    /// before its next event, resetting the tracker.
-    pub(crate) fn set_chord(&self, chord: Option<ModifierSet>) {
-        match self.chord.lock() {
+    /// Watch a new chord for `language` (`None` watches nothing). The tap
+    /// thread adopts it before its next event, resetting that tracker.
+    pub(crate) fn set_chord(&self, language: Language, chord: Option<ModifierSet>) {
+        match self.chords.lock() {
             Ok(mut current) => {
-                *current = chord;
+                current[language as usize] = chord;
             }
             Err(err) => {
                 crate::dlog!(
@@ -69,35 +75,49 @@ impl ModifierTap {
     }
 }
 
-/// Callback state, owned by the tap thread: the watched chord (shared with
-/// `ModifierTap`), the tracker for it, the tap itself (for re-enabling), and
-/// the daemon callback.
+/// Callback state, owned by the tap thread: the watched chords (shared with
+/// `ModifierTap`), one tracker per language, the tap itself (for
+/// re-enabling), and the daemon callback.
 struct TapState {
-    chord: Arc<Mutex<Option<ModifierSet>>>,
-    tracker: Option<ChordTracker>,
+    chords: Arc<Mutex<Chords>>,
+    trackers: [Option<ChordTracker>; 2],
     tap: Option<CFRetained<CFMachPort>>,
-    on_event: Box<dyn Fn(ChordEvent) + Send>,
+    on_event: Box<dyn Fn(Language, ChordEvent) + Send>,
 }
 
 impl TapState {
-    /// Adopt the currently watched chord, rebuilding the tracker when it
-    /// changed (including to or from "watch nothing").
-    fn sync_chord(&mut self) {
-        let current = match self.chord.lock() {
+    /// Adopt the currently watched chords, rebuilding a tracker when its
+    /// chord changed (including to or from "watch nothing").
+    fn sync_chords(&mut self) {
+        let current = match self.chords.lock() {
             Ok(current) => *current,
             Err(err) => {
                 crate::dlog!(
-                    "dictate: modifier-key listener: chord lock poisoned ({err}); keeping the previous chord"
+                    "dictate: modifier-key listener: chord lock poisoned ({err}); keeping the previous chords"
                 );
                 return;
             }
         };
-        let tracked = self.tracker.as_ref().map(|tracker| tracker.chord);
-        if tracked != current {
-            self.tracker = current.map(|chord| ChordTracker {
-                chord,
-                active: false,
-            });
+        for (tracker, chord) in self.trackers.iter_mut().zip(current) {
+            if tracker.as_ref().map(|tracker| tracker.chord) != chord {
+                *tracker = chord.map(|chord| ChordTracker {
+                    chord,
+                    active: false,
+                });
+            }
+        }
+    }
+
+    /// Feed one event to every tracker and report what each one saw.
+    fn feed(&mut self, mut step: impl FnMut(&mut ChordTracker) -> Option<ChordEvent>) {
+        self.sync_chords();
+        for language in Language::ALL {
+            let event = self.trackers[language as usize]
+                .as_mut()
+                .and_then(&mut step);
+            if let Some(event) = event {
+                (self.on_event)(language, event);
+            }
         }
     }
 }
@@ -105,13 +125,13 @@ impl TapState {
 /// Tap thread body: create the tap, attach it to this thread's run loop, then
 /// run it. Reports the setup outcome over `ready`.
 fn run_tap_thread(
-    chord: Arc<Mutex<Option<ModifierSet>>>,
-    on_event: Box<dyn Fn(ChordEvent) + Send>,
+    chords: Arc<Mutex<Chords>>,
+    on_event: Box<dyn Fn(Language, ChordEvent) + Send>,
     ready: mpsc::Sender<Result<(), String>>,
 ) {
     let mut state = Box::new(TapState {
-        chord,
-        tracker: None,
+        chords,
+        trackers: [None; 2],
         tap: None,
         on_event,
     });
@@ -186,23 +206,10 @@ unsafe extern "C-unwind" fn tap_callback(
     if event_type == CGEventType::FlagsChanged {
         // SAFETY: the callback event pointer is valid for the call.
         let flags = CGEvent::flags(Some(unsafe { event.as_ref() }));
-        state.sync_chord();
-        let chord_event = state
-            .tracker
-            .as_mut()
-            .and_then(|tracker| tracker.on_flags(modifiers_from_flags(flags)));
-        if let Some(chord_event) = chord_event {
-            (state.on_event)(chord_event);
-        }
+        let held = modifiers_from_flags(flags);
+        state.feed(|tracker| tracker.on_flags(held));
     } else if event_type == CGEventType::KeyDown {
-        state.sync_chord();
-        let chord_event = state
-            .tracker
-            .as_mut()
-            .and_then(|tracker| tracker.on_key_down());
-        if let Some(chord_event) = chord_event {
-            (state.on_event)(chord_event);
-        }
+        state.feed(ChordTracker::on_key_down);
     }
     event.as_ptr()
 }

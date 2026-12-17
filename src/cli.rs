@@ -32,7 +32,7 @@ pub(crate) fn command_usage(command: &str) -> Option<&'static str> {
         "listen" => "Usage: dictate listen",
         "mics" => "Usage: dictate mics",
         "config" => {
-            "Usage: dictate config [list] [--json] | get <key> | set <key> <value> | path | values\nKeys: microphone, mode, model, inference-threads, unload-after, shortcut, sounds, notifications, gpu, autostart, server.* (see dictate serve --help and config list)\nValues: see dictate config values; microphone: id or default; booleans: on/off/true/false; autostart: on/off"
+            "Usage: dictate config [list] [--json] | get <key> | set <key> <value> | path | values\nKeys: microphone, mode, model, inference-threads, unload-after, shortcut, persian-mode, persian-model, persian-shortcut, load-at-start, sounds, notifications, gpu, autostart, server.* (see dictate serve --help and config list)\nValues: see dictate config values; microphone: id or default; booleans: on/off/true/false; autostart: on/off"
         }
         "log" => "Usage: dictate log [--open]",
         "dictionary" => {
@@ -40,8 +40,8 @@ pub(crate) fn command_usage(command: &str) -> Option<&'static str> {
         }
         "daemon" => "Usage: dictate daemon [--background]",
         "autostart" => "Usage: dictate autostart on|off|status",
-        "toggle" => "Usage: dictate toggle",
-        "start" => "Usage: dictate start",
+        "toggle" => "Usage: dictate toggle [--persian]",
+        "start" => "Usage: dictate start [--persian]",
         "stop" => "Usage: dictate stop",
         "cancel" => "Usage: dictate cancel",
         "status" => "Usage: dictate status",
@@ -151,6 +151,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action<'_>, UsageError> {
             true
         }
         "benchmark" => true,
+        "toggle" | "start" => rest.is_empty() || rest == ["--persian"],
         _ => rest.is_empty(),
     };
     if !valid {

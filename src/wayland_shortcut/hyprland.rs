@@ -8,13 +8,39 @@ use anyhow::{Context, Result, bail};
 use global_hotkey::hotkey::{HotKey, Modifiers};
 use serde_json::Value;
 
-use super::{ACTION_ID, APP_ID};
+use super::{APP_ID, action_id};
+use crate::config::Language;
 
-const DESCRIPTION: &str = "Dictate voice typing (tap or hold)";
-const BEGIN_LUA: &str = "-- BEGIN Dictate shortcut (managed by Dictate Settings)";
-const END_LUA: &str = "-- END Dictate shortcut";
-const BEGIN_CONF: &str = "# BEGIN Dictate shortcut (managed by Dictate Settings)";
-const END_CONF: &str = "# END Dictate shortcut";
+/// The bind description; it also marks Lua binds as Dictate's own.
+const fn description(language: Language) -> &'static str {
+    match language {
+        Language::English => "Dictate voice typing (tap or hold)",
+        Language::Persian => "Dictate Persian voice typing (tap or hold)",
+    }
+}
+
+/// The BEGIN/END lines around each language's managed block. The English
+/// markers predate per-language shortcuts and stay as they were.
+const fn markers_for(syntax: Syntax, language: Language) -> (&'static str, &'static str) {
+    match (syntax, language) {
+        (Syntax::Lua, Language::English) => (
+            "-- BEGIN Dictate shortcut (managed by Dictate Settings)",
+            "-- END Dictate shortcut",
+        ),
+        (Syntax::Conf, Language::English) => (
+            "# BEGIN Dictate shortcut (managed by Dictate Settings)",
+            "# END Dictate shortcut",
+        ),
+        (Syntax::Lua, Language::Persian) => (
+            "-- BEGIN Dictate Persian shortcut (managed by Dictate Settings)",
+            "-- END Dictate Persian shortcut",
+        ),
+        (Syntax::Conf, Language::Persian) => (
+            "# BEGIN Dictate Persian shortcut (managed by Dictate Settings)",
+            "# END Dictate Persian shortcut",
+        ),
+    }
+}
 
 pub(crate) struct Shortcut {
     mask: u64,
@@ -106,16 +132,19 @@ fn binding_matches(binding: &Value, shortcut: &Shortcut) -> bool {
             .is_some_and(|key| key.eq_ignore_ascii_case(&shortcut.key))
 }
 
-fn owned(binding: &Value) -> bool {
-    (binding["dispatcher"] == "global" && binding["arg"] == format!("{APP_ID}:{ACTION_ID}"))
-        || (binding["dispatcher"] == "__lua" && binding["description"] == DESCRIPTION)
+/// Whether `binding` is the one Dictate manages for `language`. The other
+/// language's binding is not: taking its keys is a conflict.
+fn owned(binding: &Value, language: Language) -> bool {
+    (binding["dispatcher"] == "global"
+        && binding["arg"] == format!("{APP_ID}:{}", action_id(language)))
+        || (binding["dispatcher"] == "__lua" && binding["description"] == description(language))
 }
 
-fn check_conflicts(bindings: &[Value], shortcut: &Shortcut) -> Result<()> {
+fn check_conflicts(bindings: &[Value], shortcut: &Shortcut, language: Language) -> Result<()> {
     for binding in bindings {
         // Checking every submap is deliberately conservative: never take a
         // shortcut belonging to another action, including release bindings.
-        if binding_matches(binding, shortcut) && !owned(binding) {
+        if binding_matches(binding, shortcut) && !owned(binding, language) {
             let description = binding["description"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -149,13 +178,13 @@ fn bindings() -> Result<Vec<Value>> {
     Ok(serde_json::from_str(&hyprctl(&["binds", "-j"])?)?)
 }
 
-pub(crate) fn active(display: &str) -> Result<bool> {
+pub(crate) fn active(language: Language, display: &str) -> Result<bool> {
     let shortcut = shortcut(display)?;
     let bindings = bindings()?;
-    check_conflicts(&bindings, &shortcut)?;
+    check_conflicts(&bindings, &shortcut, language)?;
     Ok(bindings
         .iter()
-        .any(|binding| owned(binding) && binding_matches(binding, &shortcut)))
+        .any(|binding| owned(binding, language) && binding_matches(binding, &shortcut)))
 }
 
 #[derive(Clone, Copy)]
@@ -164,22 +193,17 @@ enum Syntax {
     Conf,
 }
 impl Syntax {
-    fn markers(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Lua => (BEGIN_LUA, END_LUA),
-            Self::Conf => (BEGIN_CONF, END_CONF),
-        }
-    }
-    fn block(self, shortcut: &Shortcut) -> String {
-        let (begin, end) = self.markers();
-        let action = format!("{APP_ID}:{ACTION_ID}");
+    fn block(self, shortcut: &Shortcut, language: Language) -> String {
+        let (begin, end) = markers_for(self, language);
+        let action = format!("{APP_ID}:{}", action_id(language));
+        let description = description(language);
         match self {
             Self::Lua => format!(
-                "{begin}\nhl.bind(\"{}\", hl.dsp.global(\"{action}\"), {{ description = \"{DESCRIPTION}\" }})\n{end}\n",
+                "{begin}\nhl.bind(\"{}\", hl.dsp.global(\"{action}\"), {{ description = \"{description}\" }})\n{end}\n",
                 shortcut.lua
             ),
             Self::Conf => format!(
-                "{begin}\nbindd = {}, {}, {DESCRIPTION}, global, {action}\n{end}\n",
+                "{begin}\nbindd = {}, {}, {description}, global, {action}\n{end}\n",
                 shortcut.conf_mods, shortcut.key
             ),
         }
@@ -187,8 +211,13 @@ impl Syntax {
 }
 
 /// Refuse malformed/ambiguous markers rather than risk rewriting user text.
-fn replace_block(original: &str, block: &str, syntax: Syntax) -> Result<String> {
-    let (begin, end) = syntax.markers();
+fn replace_block(
+    original: &str,
+    block: &str,
+    syntax: Syntax,
+    language: Language,
+) -> Result<String> {
+    let (begin, end) = markers_for(syntax, language);
     let starts: Vec<_> = original.match_indices(begin).map(|(i, _)| i).collect();
     let ends: Vec<_> = original.match_indices(end).map(|(i, _)| i).collect();
     match (starts.as_slice(), ends.as_slice()) {
@@ -201,7 +230,7 @@ fn replace_block(original: &str, block: &str, syntax: Syntax) -> Result<String> 
             }
         )),
         ([start], [end]) if start < end => {
-            let after = end + syntax.markers().1.len();
+            let after = end + markers_for(syntax, language).1.len();
             let after = after + usize::from(original[after..].starts_with('\n'));
             Ok(format!(
                 "{}{block}{}",
@@ -268,9 +297,9 @@ fn validate_reload() -> Result<()> {
 
 /// Run on a background thread. Validate first, back up, change only our block,
 /// reload, then verify the actual binding. Roll back our edit on any failure.
-pub(crate) fn install(display: &str) -> Result<PathBuf> {
+pub(crate) fn install(language: Language, display: &str) -> Result<PathBuf> {
     let shortcut = shortcut(display)?;
-    check_conflicts(&bindings()?, &shortcut)?;
+    check_conflicts(&bindings()?, &shortcut, language)?;
     let errors = hyprctl(&["configerrors"])?;
     if !errors.trim().is_empty() && errors.trim() != "ok" {
         bail!(
@@ -280,7 +309,12 @@ pub(crate) fn install(display: &str) -> Result<PathBuf> {
     }
     let (path, syntax) = config_path()?;
     let original = std::fs::read_to_string(&path)?;
-    let updated = replace_block(&original, &syntax.block(&shortcut), syntax)?;
+    let updated = replace_block(
+        &original,
+        &syntax.block(&shortcut, language),
+        syntax,
+        language,
+    )?;
     // Backups have unique names and never replace a previous backup.
     use std::io::Write;
     let mut backup = tempfile::Builder::new()
@@ -296,7 +330,7 @@ pub(crate) fn install(display: &str) -> Result<PathBuf> {
     }
     atomic_write(&path, &updated)?;
     let validation = validate_reload().and_then(|()| {
-        if !active(display)? { bail!("Hyprland did not load the Dictate shortcut. Check that your config loads the user bindings file."); }
+        if !active(language, display)? { bail!("Hyprland did not load the Dictate shortcut. Check that your config loads the user bindings file."); }
         Ok(())
     });
     if let Err(err) = validation {
@@ -334,30 +368,46 @@ mod tests {
     #[test]
     fn conflicts_cover_case_release_and_submaps_but_allow_our_binding() {
         let shortcut = shortcut("Ctrl+Shift+Space").unwrap();
+        let english = Language::English;
         let binding = serde_json::json!({"modmask":5,"key":"SPACE","description":"Another app", "release":true,"submap":"special","dispatcher":"exec"});
-        assert!(check_conflicts(&[binding], &shortcut).is_err());
-        let own = serde_json::json!({"modmask":5,"key":"space","dispatcher":"global","arg":format!("{APP_ID}:{ACTION_ID}")});
-        assert!(check_conflicts(&[own], &shortcut).is_ok());
+        assert!(check_conflicts(&[binding], &shortcut, english).is_err());
+        let own = serde_json::json!({"modmask":5,"key":"space","dispatcher":"global","arg":format!("{APP_ID}:{}", action_id(english))});
+        assert!(check_conflicts(std::slice::from_ref(&own), &shortcut, english).is_ok());
+        // The English binding blocks the same keys for Persian.
+        assert!(check_conflicts(&[own], &shortcut, Language::Persian).is_err());
         let unrelated = serde_json::json!({"modmask":4,"key":"space","dispatcher":"exec"});
-        assert!(check_conflicts(&[unrelated], &shortcut).is_ok());
+        assert!(check_conflicts(&[unrelated], &shortcut, english).is_ok());
     }
     #[test]
     fn managed_block_is_idempotent_and_preserves_surrounding_config() {
         for syntax in [Syntax::Lua, Syntax::Conf] {
-            let a = syntax.block(&shortcut("Ctrl+Shift+Space").unwrap());
-            let b = syntax.block(&shortcut("F8").unwrap());
+            let en = Language::English;
+            let a = syntax.block(&shortcut("Ctrl+Shift+Space").unwrap(), en);
+            let b = syntax.block(&shortcut("F8").unwrap(), en);
             let original = "personal binding\n";
-            let installed = replace_block(original, &a, syntax).unwrap();
-            assert_eq!(replace_block(&installed, &a, syntax).unwrap(), installed);
+            let installed = replace_block(original, &a, syntax, en).unwrap();
+            assert_eq!(
+                replace_block(&installed, &a, syntax, en).unwrap(),
+                installed
+            );
             let surrounded = format!("{installed}another binding\n");
             assert_eq!(
-                replace_block(&surrounded, &b, syntax).unwrap(),
+                replace_block(&surrounded, &b, syntax, en).unwrap(),
                 format!("{original}{b}another binding\n")
             );
-            let (begin, end) = syntax.markers();
-            assert!(replace_block(begin, &a, syntax).is_err());
-            assert!(replace_block(&format!("{end}\n{begin}"), &a, syntax).is_err());
-            assert!(replace_block(&format!("{installed}{a}"), &b, syntax).is_err());
+            let (begin, end) = markers_for(syntax, en);
+            assert!(replace_block(begin, &a, syntax, en).is_err());
+            assert!(replace_block(&format!("{end}\n{begin}"), &a, syntax, en).is_err());
+            assert!(replace_block(&format!("{installed}{a}"), &b, syntax, en).is_err());
+            // The Persian block lives next to the English one, untouched by it.
+            let fa = Language::Persian;
+            let p = syntax.block(&shortcut("Ctrl+Alt+Space").unwrap(), fa);
+            let both = replace_block(&installed, &p, syntax, fa).unwrap();
+            assert_eq!(both, format!("{installed}{p}"));
+            assert_eq!(
+                replace_block(&both, &b, syntax, en).unwrap(),
+                format!("{original}{b}{p}")
+            );
         }
     }
 }

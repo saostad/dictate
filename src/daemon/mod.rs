@@ -194,11 +194,24 @@ pub(crate) enum Job {
     /// Swap in the Moonshine runtime/model (a switch to moonshine); drops the
     /// other models, then acks [`UserEvent::ModeSwapped`].
     SwapMoonshine(crate::moonshine::Moonshine),
-    /// Free the resident speech model after the idle time set in Settings.
-    Unload,
-    /// Load back the model freed by [`Job::Unload`]; sent when a recording
-    /// starts, so its audio queues behind the load instead of being lost.
+    /// The language of the recording that starts next: its Whole/Pauses
+    /// jobs use that language's model. Sent before the recording's audio.
+    Use(crate::config::Language),
+    /// Free one language's speech model after the idle time set in Settings.
+    Unload(crate::config::Language),
+    /// Load back the English model freed by [`Job::Unload`] (or not loaded at
+    /// startup); sent when a recording starts, so its audio queues behind the
+    /// load instead of being lost.
     Reload,
+    /// Load this Persian model unless it is already loaded. `announce` shows
+    /// "loaded" once it is ready (a recording is waiting for it).
+    LoadPersian {
+        model: crate::config::SpeechModel,
+        announce: bool,
+    },
+    /// Swap in a freshly loaded Persian model (a Persian model switch), then
+    /// ack [`UserEvent::ModeSwapped`].
+    SwapPersian(crate::asr::Asr, crate::config::SpeechModel),
 }
 
 impl std::fmt::Debug for Job {
@@ -217,8 +230,11 @@ impl std::fmt::Debug for Job {
             Job::SwapAsr(_) => "SwapAsr",
             Job::SwapLive(_) => "SwapLive",
             Job::SwapMoonshine(_) => "SwapMoonshine",
-            Job::Unload => "Unload",
+            Job::Use(_) => "Use",
+            Job::Unload(_) => "Unload",
             Job::Reload => "Reload",
+            Job::LoadPersian { .. } => "LoadPersian",
+            Job::SwapPersian(..) => "SwapPersian",
         };
         write!(f, "{name}")
     }
@@ -259,7 +275,7 @@ fn dictation_mode() -> crate::config::Mode {
 pub(crate) enum UserEvent {
     /// A command from a socket client; the reply goes back on the channel.
     #[cfg(unix)]
-    Command(Command, mpsc::Sender<String>),
+    Command(Command, crate::config::Language, mpsc::Sender<String>),
     /// The worker finished one transcription; back to Idle.
     WorkerDone,
     /// A global hotkey press or release.
@@ -267,7 +283,7 @@ pub(crate) enum UserEvent {
     /// A modifier-chord press, release or interruption (macOS only; never
     /// sent on other systems).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Chord(crate::hotkey::ChordEvent),
+    Chord(crate::config::Language, crate::hotkey::ChordEvent),
     /// A tray menu click.
     Menu(tray_icon::menu::MenuEvent),
     /// The worker swapped in a pending mode switch's model; the switch can
@@ -288,7 +304,7 @@ pub(crate) enum UserEvent {
     #[cfg(target_os = "linux")]
     WaylandShortcut(u64, crate::wayland_shortcut::Event),
     #[cfg(target_os = "linux")]
-    WaylandShortcutInstalled(String, Result<PathBuf, String>),
+    WaylandShortcutInstalled(crate::config::Language, String, Result<PathBuf, String>),
     #[cfg(target_os = "linux")]
     SetShortcut(String, mpsc::Sender<String>),
     #[cfg(unix)]
@@ -344,6 +360,9 @@ struct ModelSwitch {
     target: SwitchTarget,
     /// The target model's files are downloading first.
     downloading: bool,
+    /// Started by the first Persian dictation, to fetch a model that was
+    /// never downloaded (nothing was chosen, so the confirmation differs).
+    first_use: bool,
 }
 
 /// Daemon log file, opened when stderr is not a terminal.
@@ -569,10 +588,30 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     let replaced_persian_2b = settings_problem.is_none() && crate::config::names_persian_2b();
     if settings_problem.is_none() {
         match crate::config::migrate_selection(&file_settings) {
-            Ok(Some(backup)) => dlog!(
-                "Migrated mode/model settings; previous config: {}",
-                backup.display()
-            ),
+            Ok(Some(backup)) => {
+                dlog!(
+                    "Migrated mode/model settings; previous config: {}",
+                    backup.display()
+                );
+                if backup
+                    .to_string_lossy()
+                    .contains(crate::config::PERSIAN_PROFILE_MIGRATION)
+                {
+                    let (migrated, _) = crate::config::load();
+                    crate::notify::show(
+                        crate::notify::Kind::Info,
+                        "dictate: Persian now has its own shortcut",
+                        &format!(
+                            "{} moved to the Persian shortcut ({}). English uses {}. Change either in Settings.",
+                            migrated.persian.selection().model.display_name(),
+                            crate::tray::shortcut_menu_text(&migrated.persian.hotkey),
+                            crate::config::Selection::from_settings(&migrated)
+                                .model
+                                .display_name()
+                        ),
+                    );
+                }
+            }
             Ok(None) => {}
             Err(err) => dlog!("Could not migrate mode/model settings: {err:#}"),
         }
@@ -623,12 +662,24 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         _ => crate::hotkey::resolve_file_hotkey(&file_settings.hotkey, mac)
             .map_err(|message| anyhow::anyhow!("{message}"))?,
     };
+    let persian_hotkey = resolve_persian_hotkey(&file_settings.persian.hotkey, &hotkey.display);
     let load_start = Instant::now();
     let switch_progress = Arc::new(Mutex::new(SwitchProgress::default()));
-    let loading_notice =
-        crate::notify::delayed_status(BUSY_NOTICE_DELAY, "Loading the speech model…");
-    let (models, live_fallback) = load_daemon_models(dictation_mode(), &switch_progress)?;
-    drop(loading_notice);
+    let preload = file_settings.load_models_at_start;
+    let (models, live_fallback, initially_unloaded) = if preload {
+        let loading_notice =
+            crate::notify::delayed_status(BUSY_NOTICE_DELAY, "Loading the speech model…");
+        let (models, live_fallback) = load_daemon_models(dictation_mode(), &switch_progress)?;
+        drop(loading_notice);
+        (models, live_fallback, None)
+    } else {
+        dlog!("Models load on first use (load_models_at_start = false)");
+        (
+            WorkerModels::empty(),
+            false,
+            Some(ResidentModel::for_mode(dictation_mode())),
+        )
+    };
     #[cfg(unix)]
     let socket_file = {
         let path = socket::socket_path()?;
@@ -646,10 +697,14 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     let listener = socket::bind_listener(&socket_file)?;
     // Ready only once the final model is loaded and the socket is bound, so
     // the line never precedes a fallback load or a missing socket.
-    dlog!(
-        "model loaded in {} ms. Ready: run \"dictate toggle\" to start/stop recording.",
-        load_start.elapsed().as_millis()
-    );
+    if preload {
+        dlog!(
+            "model loaded in {} ms. Ready: run \"dictate toggle\" to start/stop recording.",
+            load_start.elapsed().as_millis()
+        );
+    } else {
+        dlog!("Ready: run \"dictate toggle\" to start/stop recording.");
+    }
     crate::notify::show_status("Ready to dictate.");
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     // Menu bar app: tray icon only, no Dock icon or app menu.
@@ -664,7 +719,9 @@ fn run_daemon_inner() -> anyhow::Result<()> {
     let (to_worker, worker_rx) = mpsc::channel::<Job>();
     let worker_proxy = event_loop.create_proxy();
     let loaded_asr_model = models.asr.as_ref().map(|_| crate::config::speech_model());
-    let worker = std::thread::spawn(move || transcribe_worker(worker_rx, worker_proxy, models));
+    let worker = std::thread::spawn(move || {
+        transcribe_worker(worker_rx, worker_proxy, models, initially_unloaded)
+    });
     #[cfg(unix)]
     {
         let socket_proxy = event_loop.create_proxy();
@@ -683,9 +740,22 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         switch_progress,
         event_loop.create_proxy(),
     );
-    setup_hotkey(&event_loop, hotkey, &mut app);
-    delete_replaced_persian_models(loaded_asr_model);
-    start_persian_nano_update(loaded_asr_model);
+    app.models_unloaded = !preload;
+    if preload && app.settings.persian.enabled() {
+        // In the background: Ready (and English) never waits for it.
+        app.load_persian(false);
+    }
+    let mut shortcuts = vec![(crate::config::Language::English, hotkey)];
+    match persian_hotkey {
+        Some(config) => shortcuts.push((crate::config::Language::Persian, config)),
+        None => {
+            app.hotkey_display[crate::config::Language::Persian as usize] =
+                crate::hotkey::SHORTCUT_OFF.to_string();
+        }
+    }
+    setup_hotkey(&event_loop, shortcuts, &mut app);
+    delete_replaced_persian_models(app.persian_model_in_use());
+    start_persian_nano_update(app.persian_model_in_use());
     spawn_idle_ticker(event_loop.create_proxy());
     let result = event_loop
         .run_app(&mut app)
@@ -799,7 +869,8 @@ fn start_persian_nano_update(loaded: Option<crate::config::SpeechModel>) {
     });
 }
 
-/// Which engine the worker freed, so [`Job::Reload`] loads the same one.
+/// Which English engine the worker freed (or never loaded), so
+/// [`Job::Reload`] loads the right one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResidentModel {
     Asr,
@@ -807,8 +878,30 @@ enum ResidentModel {
     Moonshine,
 }
 
+impl ResidentModel {
+    /// The English engine a runtime mode needs.
+    fn for_mode(mode: crate::config::Mode) -> Self {
+        match mode {
+            crate::config::Mode::Live => Self::Live,
+            crate::config::Mode::Moonshine => Self::Moonshine,
+            crate::config::Mode::Whole | crate::config::Mode::Pauses => Self::Asr,
+        }
+    }
+}
+
 impl WorkerModels {
-    /// The engine currently loaded, if any.
+    /// No model loaded yet (models load on first use).
+    fn empty() -> Self {
+        Self {
+            asr: None,
+            live: None,
+            moonshine: None,
+            persian: None,
+            persian_model: None,
+        }
+    }
+
+    /// The English engine currently loaded, if any.
     fn resident(&self) -> Option<ResidentModel> {
         if self.asr.is_some() {
             Some(ResidentModel::Asr)
@@ -821,12 +914,22 @@ impl WorkerModels {
         }
     }
 
-    /// Drop every model and hand the freed heap back to the OS.
-    fn unload(&mut self) {
+    /// Drop the English model and hand the freed heap back to the OS.
+    fn unload_english(&mut self) {
         self.asr = None;
         self.live = None;
         self.moonshine = None;
         release_freed_memory();
+    }
+
+    /// Drop the Persian model and hand the freed heap back to the OS.
+    fn unload_persian(&mut self) -> bool {
+        self.persian_model = None;
+        let had = self.persian.take().is_some();
+        if had {
+            release_freed_memory();
+        }
+        had
     }
 }
 
@@ -876,12 +979,15 @@ fn release_freed_memory() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn release_freed_memory() {}
 
-/// Models owned by the transcription worker. Only the selected engine is
-/// resident; a successful Settings/tray switch replaces it with the new one.
+/// Models owned by the transcription worker: at most one English engine
+/// (`asr`, `live` or `moonshine`) and one Persian model, each loaded, freed
+/// and switched on its own.
 struct WorkerModels {
     asr: Option<crate::asr::Asr>,
     live: Option<crate::live::Live>,
     moonshine: Option<crate::moonshine::Session<crate::moonshine::Moonshine>>,
+    persian: Option<crate::asr::Asr>,
+    persian_model: Option<crate::config::SpeechModel>,
 }
 
 /// Load the model the startup mode needs. Live mode checks the model files
@@ -909,9 +1015,8 @@ fn load_daemon_models(
             Ok(moonshine) => {
                 return Ok((
                     WorkerModels {
-                        asr: None,
-                        live: None,
                         moonshine: Some(crate::moonshine::Session::new(moonshine)),
+                        ..WorkerModels::empty()
                     },
                     false,
                 ));
@@ -962,9 +1067,8 @@ fn load_daemon_models(
     }
     Ok((
         WorkerModels {
-            asr: None,
             live: Some(live),
-            moonshine: None,
+            ..WorkerModels::empty()
         },
         false,
     ))
@@ -977,24 +1081,51 @@ fn load_asr_models(live_fallback: bool) -> anyhow::Result<(WorkerModels, bool)> 
     Ok((
         WorkerModels {
             asr: Some(asr),
-            live: None,
-            moonshine: None,
+            ..WorkerModels::empty()
         },
         live_fallback,
     ))
 }
 
-/// Register the global trigger and keep its manager/session alive
-/// in the app. Never fatal: the socket commands always keep working.
+/// The Persian shortcut to register at startup, or `None` when it is off or
+/// unusable (logged and shown; English keeps working).
+fn resolve_persian_hotkey(value: &str, english: &str) -> Option<crate::hotkey::HotkeyConfig> {
+    if crate::hotkey::is_off(value) {
+        return None;
+    }
+    let mac = cfg!(target_os = "macos");
+    let problem = match crate::hotkey::resolve_file_hotkey(value, mac) {
+        Ok(config) if !crate::config_cli::same_shortcut(&config.display, english) => {
+            return Some(config);
+        }
+        Ok(config) => format!(
+            "The Persian shortcut {} is the same as the English one. Choose another Persian shortcut in Settings.",
+            crate::hotkey::shortcut_label(&config.display, mac)
+        ),
+        Err(message) => message,
+    };
+    dlog!("error: Persian shortcut not registered: {problem}");
+    crate::notify::show(
+        crate::notify::Kind::Error,
+        "dictate: Persian shortcut is not working",
+        &problem,
+    );
+    None
+}
+
+/// Register each language's trigger and keep its manager/session alive in
+/// the app. Never fatal: the socket commands always keep working.
 fn setup_hotkey(
     event_loop: &EventLoop<UserEvent>,
-    config: crate::hotkey::HotkeyConfig,
+    configs: Vec<(crate::config::Language, crate::hotkey::HotkeyConfig)>,
     app: &mut DaemonApp,
 ) {
-    app.hotkey_display = config.display.clone();
+    for (language, config) in &configs {
+        app.hotkey_display[*language as usize] = config.display.clone();
+    }
     if crate::hotkey::wayland_session() {
         #[cfg(target_os = "linux")]
-        app.start_wayland_shortcut(&config.display);
+        app.start_wayland_shortcut();
         return;
     }
     // Forward HotKey events now, so a later switch to a key trigger works
@@ -1006,54 +1137,27 @@ fn setup_hotkey(
         }
     }));
     let mac = cfg!(target_os = "macos");
-    let label = crate::hotkey::shortcut_label(&config.display, mac);
-    match config.trigger {
-        crate::hotkey::Trigger::Key(hotkey) => {
-            let manager = match GlobalHotKeyManager::new().and_then(|manager| {
-                manager.register(hotkey)?;
-                Ok(manager)
-            }) {
-                Ok(manager) => manager,
-                Err(err) => {
-                    dlog!(
-                        "error: Could not register hotkey {}: {err}. Socket commands still work.",
-                        config.display
-                    );
-                    crate::notify::show(
-                        crate::notify::Kind::Error,
-                        &format!("dictate: shortcut {label} is not working"),
-                        "Another app may be using it. Choose a different shortcut in Settings; the menu bar icon still starts dictation.",
-                    );
-                    return;
-                }
-            };
-            app.hotkey = Some(hotkey);
-            app._hotkey_manager = Some(manager);
-            dlog!("Hotkey: {label} (tap to toggle, hold to talk)");
-        }
-        crate::hotkey::Trigger::Chord(chord) => {
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(message) = app.ensure_modifier_tap() {
-                    dlog!("{message} Socket commands still work.");
-                    app.last_shortcut_error = Some(message.clone());
-                    crate::notify::show(
-                        crate::notify::Kind::Error,
-                        &format!("dictate: could not use shortcut {label}"),
-                        &message,
-                    );
-                    return;
-                }
-                if let Some(tap) = &app.modifier_tap {
-                    tap.set_chord(Some(chord));
-                }
-                app.hotkey = None;
-                dlog!("Hotkey: {label} (tap to toggle, hold to talk)");
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = chord;
-                // Unreachable: resolve rejects chords on other systems.
+    for (language, config) in configs {
+        let label = crate::hotkey::shortcut_label(&config.display, mac);
+        match app.install_trigger(language, Some(config.trigger)) {
+            Ok(()) => dlog!(
+                "{} shortcut: {label} (tap to toggle, hold to talk)",
+                language.display_name()
+            ),
+            Err(message) => {
+                dlog!(
+                    "error: Could not register the {} shortcut {label}: {message}. Socket commands still work.",
+                    language.display_name()
+                );
+                app.last_shortcut_error = Some(message.clone());
+                crate::notify::show(
+                    crate::notify::Kind::Error,
+                    &format!("dictate: shortcut {label} is not working"),
+                    &format!(
+                        "{message} Choose a different {} shortcut in Settings; the menu bar icon still starts dictation.",
+                        language.display_name()
+                    ),
+                );
             }
         }
     }
@@ -1070,8 +1174,11 @@ struct DaemonApp {
     vad: Option<crate::vad::Vad>,
     to_worker: mpsc::Sender<Job>,
     worker: std::thread::JoinHandle<()>,
-    hotkey: Option<HotKey>,
-    hotkey_display: String,
+    /// Each language's registered key shortcut (`None`: off, or a chord),
+    /// indexed by `Language as usize`.
+    hotkeys: [Option<HotKey>; 2],
+    /// Each language's shortcut value (`"off"` when the Persian one is off).
+    hotkey_display: [String; 2],
     press_started: Option<Instant>,
     tap_armed: bool,
     /// True when the current recording was started by a modifier-chord press
@@ -1091,12 +1198,21 @@ struct DaemonApp {
     loaded_asr_model: Option<crate::config::SpeechModel>,
     /// A model switch loading on a background thread, if any.
     mode_switch: Option<ModelSwitch>,
-    /// When the speech model was last used (recording, transcription or a
-    /// model switch); the idle unload counts from here.
+    /// When the English speech model was last used (recording,
+    /// transcription or a model switch); its idle unload counts from here.
     last_activity: Instant,
-    /// The worker freed the speech model after idling; the next recording
-    /// reloads it.
+    /// The English model is not in memory (freed after idling, or not loaded
+    /// at startup); the next English recording loads it.
     models_unloaded: bool,
+    /// The Persian model the worker holds or is loading, if any.
+    loaded_persian_model: Option<crate::config::SpeechModel>,
+    /// When the Persian model was last used; its idle unload counts from here.
+    persian_last_activity: Instant,
+    /// The language of the current (or last) recording.
+    active_language: crate::config::Language,
+    /// The language whose shortcut is held down, if any (pairs with
+    /// `press_started`).
+    press_language: Option<crate::config::Language>,
     /// Pending "Transcribing…" status; dropped when the worker finishes.
     busy_notice: Option<crate::notify::DelayedStatus>,
     tray: Option<crate::tray::Tray>,
@@ -1139,7 +1255,11 @@ struct DaemonApp {
     #[cfg(target_os = "linux")]
     wayland_portal_ready: bool,
     #[cfg(target_os = "linux")]
-    pending_wayland_shortcut: Option<String>,
+    pending_wayland_shortcut: Option<(crate::config::Language, String)>,
+    /// Hyprland: bind the pending shortcut as soon as the portal has
+    /// registered its (newly enabled) action.
+    #[cfg(target_os = "linux")]
+    hyprland_install_after_ready: bool,
     menu_proxy: EventLoopProxy<UserEvent>,
     /// Held so the registration stays alive; dropping it would unregister.
     /// Never read, hence the underscore.
@@ -1163,8 +1283,8 @@ impl DaemonApp {
             vad: None,
             to_worker,
             worker,
-            hotkey: None,
-            hotkey_display: String::new(),
+            hotkeys: [None; 2],
+            hotkey_display: [String::new(), crate::hotkey::SHORTCUT_OFF.to_string()],
             press_started: None,
             tap_armed: false,
             chord_started_recording: false,
@@ -1177,6 +1297,10 @@ impl DaemonApp {
             mode_switch: None,
             last_activity: Instant::now(),
             models_unloaded: false,
+            loaded_persian_model: None,
+            persian_last_activity: Instant::now(),
+            active_language: crate::config::Language::English,
+            press_language: None,
             busy_notice: None,
             tray: None,
             tray_attempted: false,
@@ -1200,20 +1324,109 @@ impl DaemonApp {
             wayland_portal_ready: false,
             #[cfg(target_os = "linux")]
             pending_wayland_shortcut: None,
+            #[cfg(target_os = "linux")]
+            hyprland_install_after_ready: false,
             menu_proxy,
             _hotkey_manager: None,
         }
     }
 
-    /// Dictation mode for the next recording: a streaming mode whose startup
-    /// checks failed maps to whole for this session.
+    /// Dictation mode for the current recording's language.
     fn current_mode(&self) -> crate::config::Mode {
+        match self.active_language {
+            crate::config::Language::English => self.english_mode(),
+            crate::config::Language::Persian => self.settings.persian.selection().runtime_mode(),
+        }
+    }
+
+    /// English dictation mode: a streaming mode whose startup checks failed
+    /// maps to whole for this session.
+    fn english_mode(&self) -> crate::config::Mode {
         let mode = dictation_mode();
         if mode.is_streaming() && self.live_fallback {
             crate::config::Mode::Whole
         } else {
             mode
         }
+    }
+
+    /// The current mode and model of `language`'s profile.
+    fn profile_selection(&self, language: crate::config::Language) -> SwitchTarget {
+        match language {
+            crate::config::Language::English => crate::config::effective_selection(&self.settings),
+            crate::config::Language::Persian => self.settings.persian.selection(),
+        }
+    }
+
+    /// The Persian model the Persian shortcut uses, if the shortcut is on.
+    fn persian_model_in_use(&self) -> Option<crate::config::SpeechModel> {
+        self.settings
+            .persian
+            .enabled()
+            .then(|| self.settings.persian.selection().model.batch_model())
+            .flatten()
+    }
+
+    /// Have the worker load the Persian model unless it already holds it.
+    /// `announce` says "loaded" once it is ready. A model that was never
+    /// downloaded is skipped; the first Persian dictation downloads it.
+    fn load_persian(&mut self, announce: bool) {
+        let Some(model) = self.settings.persian.selection().model.batch_model() else {
+            return;
+        };
+        if !persian_files_ready(model) {
+            dlog!(
+                "Persian model {} is not downloaded yet; the first Persian dictation downloads it",
+                model.as_str()
+            );
+            return;
+        }
+        if self
+            .to_worker
+            .send(Job::LoadPersian { model, announce })
+            .is_ok()
+        {
+            self.loaded_persian_model = Some(model);
+        }
+        // A dead worker is reported by the command path.
+    }
+
+    /// Run a command from `language`'s shortcut or `dictate <cmd> --persian`.
+    /// A start picks the language; while one language is recording or
+    /// transcribing, the other's start/toggle is refused.
+    fn handle_command_for(&mut self, cmd: Command, language: crate::config::Language) -> String {
+        if matches!(cmd, Command::Start | Command::Toggle) {
+            if self.state == State::Idle {
+                let persian = self.settings.persian.selection();
+                if language == crate::config::Language::Persian
+                    && self.mode_switch.is_none()
+                    && !self.worker.is_finished()
+                    && switch_needs_download(persian, self.loaded_persian_model)
+                {
+                    // Never downloaded: fetch it now, like choosing it would.
+                    dlog!(
+                        "The Persian model {} is not downloaded; downloading it before the first Persian dictation",
+                        persian.model.as_str()
+                    );
+                    self.begin_switch(persian);
+                    if let Some(switch) = &mut self.mode_switch {
+                        switch.first_use = true;
+                    }
+                    return "err downloading the Persian model; dictate again when it is ready"
+                        .to_string();
+                }
+                self.active_language = language;
+            } else if language != self.active_language {
+                let message = format!(
+                    "A {} dictation is running; finish it first",
+                    self.active_language.display_name()
+                );
+                dlog!("{message}");
+                crate::notify::show(crate::notify::Kind::Info, "dictate", &message);
+                return format!("err {message}");
+            }
+        }
+        self.handle_command(cmd)
     }
 
     /// Run one command through the state machine and return the one-line
@@ -1273,43 +1486,55 @@ impl DaemonApp {
         reply
     }
 
-    /// Map a hotkey press/release to a command and run it. A hotkey has no
-    /// requester, so the reply is dropped; genuine failures are already
-    /// logged by [`DaemonApp::run_action`].
+    /// Map a hotkey press/release to its language's command and run it. A
+    /// hotkey has no requester, so the reply is dropped; genuine failures are
+    /// already logged by [`DaemonApp::run_action`].
     fn handle_hotkey(&mut self, event: GlobalHotKeyEvent) {
-        if self.hotkey.map(|hotkey| hotkey.id()) != Some(event.id) {
+        let Some(language) = crate::config::Language::ALL.into_iter().find(|language| {
+            self.hotkeys[*language as usize].map(|hotkey| hotkey.id()) == Some(event.id)
+        }) else {
             return;
-        }
-        self.handle_trigger(event.state);
+        };
+        self.handle_trigger(event.state, language);
     }
 
     /// Map a modifier-chord event to a command and run it. Presses and
     /// releases share the hotkey logic; a chord-started recording remembers
     /// its origin so `Interrupted` (another key pressed while held) can
     /// cancel it.
-    fn handle_chord(&mut self, event: crate::hotkey::ChordEvent) {
+    fn handle_chord(
+        &mut self,
+        event: crate::hotkey::ChordEvent,
+        language: crate::config::Language,
+    ) {
         match event {
             crate::hotkey::ChordEvent::Pressed => {
                 let before = self.state;
-                self.handle_trigger(HotKeyState::Pressed);
+                self.handle_trigger(HotKeyState::Pressed, language);
                 if before == State::Idle && self.state == State::Recording {
                     self.chord_started_recording = true;
                 }
             }
             crate::hotkey::ChordEvent::Released => {
-                self.handle_trigger(HotKeyState::Released);
-                self.chord_started_recording = false;
+                if self.press_language == Some(language) {
+                    self.chord_started_recording = false;
+                }
+                self.handle_trigger(HotKeyState::Released, language);
             }
             crate::hotkey::ChordEvent::Interrupted => {
-                if self.chord_started_recording && self.state == State::Recording {
+                if self.chord_started_recording
+                    && self.state == State::Recording
+                    && self.active_language == language
+                {
                     drop(self.handle_command(Command::Cancel));
                     self.press_started = None;
+                    self.press_language = None;
                     self.tap_armed = false;
                     self.chord_started_recording = false;
                     dlog!(
                         "Recording cancelled: another key was pressed with {}",
                         crate::hotkey::shortcut_label(
-                            &self.hotkey_display,
+                            &self.hotkey_display[language as usize],
                             cfg!(target_os = "macos")
                         )
                     );
@@ -1321,7 +1546,9 @@ impl DaemonApp {
     /// Shared press/release logic for both trigger sources. While the
     /// Settings window is recording a shortcut, presses are ignored so
     /// trying the current shortcut doesn't start dictation.
-    fn handle_trigger(&mut self, state: HotKeyState) {
+    /// A press of one language's shortcut picks that language when idle;
+    /// while the other language is recording or transcribing it is ignored.
+    fn handle_trigger(&mut self, state: HotKeyState, language: crate::config::Language) {
         if self.shortcut_busy
             || self
                 .settings_window
@@ -1329,6 +1556,7 @@ impl DaemonApp {
                 .is_some_and(|window| window.capture.recording)
         {
             self.press_started = None;
+            self.press_language = None;
             return;
         }
         match state {
@@ -1336,7 +1564,16 @@ impl DaemonApp {
                 if self.press_started.is_some() {
                     return;
                 }
+                if !accepts_trigger(self.state, self.active_language, language) {
+                    dlog!(
+                        "Ignored the {} shortcut: a {} dictation is running",
+                        language.display_name(),
+                        self.active_language.display_name()
+                    );
+                    return;
+                }
                 self.press_started = Some(Instant::now());
+                self.press_language = Some(language);
                 if let Some(cmd) = crate::hotkey::hotkey_action(
                     self.state,
                     HotKeyState::Pressed,
@@ -1344,10 +1581,14 @@ impl DaemonApp {
                     self.tap_armed,
                 ) {
                     self.tap_armed = false;
-                    drop(self.handle_command(cmd));
+                    drop(self.handle_command_for(cmd, language));
                 }
             }
             HotKeyState::Released => {
+                if self.press_language != Some(language) {
+                    return;
+                }
+                self.press_language = None;
                 let Some(started) = self.press_started.take() else {
                     return;
                 };
@@ -1359,7 +1600,7 @@ impl DaemonApp {
                     self.tap_armed,
                 ) {
                     self.tap_armed = false;
-                    drop(self.handle_command(cmd));
+                    drop(self.handle_command_for(cmd, language));
                 } else if self.state == State::Recording
                     && held_ms < crate::hotkey::HOLD_THRESHOLD_MS
                 {
@@ -1399,15 +1640,25 @@ impl DaemonApp {
         }
     }
 
+    /// Each language's mode + model and shortcut for the tray.
+    fn tray_choices(&self) -> crate::tray::TrayChoices {
+        crate::tray::TrayChoices {
+            selections: crate::config::Language::ALL
+                .map(|language| self.profile_selection(language)),
+            shortcuts: self.hotkey_display.clone(),
+        }
+    }
+
     fn sync_tray(&self) {
         if let Some(tray) = &self.tray
             && let Err(err) = tray.sync_state(
                 self.state,
-                crate::config::effective_selection(&self.settings),
+                &self.tray_choices(),
                 self.settings.inference_threads,
                 crate::tray::MemoryStatus {
                     unload_after: self.settings.unload_after,
-                    unloaded: self.models_unloaded,
+                    // Every model is out of memory.
+                    unloaded: self.models_unloaded && self.loaded_persian_model.is_none(),
                 },
                 self.tray_busy(),
                 self.tray_mic().as_deref(),
@@ -1501,7 +1752,13 @@ impl DaemonApp {
         match action {
             None => {}
             Some(crate::tray::TrayAction::Toggle) => {
-                drop(self.handle_command(Command::Toggle));
+                // Starts English; stops whichever language is recording.
+                let language = if self.state == State::Idle {
+                    crate::config::Language::English
+                } else {
+                    self.active_language
+                };
+                drop(self.handle_command_for(Command::Toggle, language));
             }
             Some(crate::tray::TrayAction::Cancel) => {
                 drop(self.handle_command(Command::Cancel));
@@ -1523,10 +1780,7 @@ impl DaemonApp {
                 );
                 event_loop.exit();
             }
-            Some(crate::tray::TrayAction::SelectMode(mode)) => self.switch_mode(mode),
-            Some(crate::tray::TrayAction::SelectSpeechModel(model)) => {
-                self.switch_speech_model(model)
-            }
+            Some(crate::tray::TrayAction::Select(target)) => self.switch_selection(target),
             Some(crate::tray::TrayAction::SelectInferenceThreads(threads)) => {
                 self.switch_inference_threads(threads)
             }
@@ -1547,6 +1801,14 @@ impl DaemonApp {
     }
 
     /// Set the `Use GPU` setting and save; models loaded from now on use it.
+    /// Turn loading models at start on or off. It takes effect at the next
+    /// start; models already in memory stay until they idle out.
+    fn set_load_at_start(&mut self, new: bool) {
+        self.settings.load_models_at_start = new;
+        self.report_save_error(crate::config::save(&self.settings));
+        Self::confirm_settings_change(&crate::tray::SettingsChange::LoadAtStart(new), false);
+    }
+
     fn set_gpu(&mut self, new: bool) {
         self.settings.gpu = new;
         crate::config::refresh_gpu(new);
@@ -1596,36 +1858,66 @@ impl DaemonApp {
         }
         self.settings.unload_after = choice;
         self.last_activity = Instant::now();
+        self.persian_last_activity = Instant::now();
         self.report_save_error(crate::config::save(&self.settings));
         Self::confirm_settings_change(&crate::tray::SettingsChange::UnloadAfter(choice), false);
         self.sync_tray();
     }
 
-    /// Free the speech model when it has been idle for the chosen time. Never
-    /// while recording, transcribing or switching models.
+    /// Free each language's speech model when it has been idle for the
+    /// chosen time, separately: an unused language is freed while the other
+    /// stays loaded. Never while recording, transcribing or switching models.
     fn check_idle_unload(&mut self) {
         let Some(limit) = self.settings.unload_after.duration() else {
             return;
         };
-        if self.models_unloaded
-            || self.state != State::Idle
-            || self.mode_switch.is_some()
-            || self.last_activity.elapsed() < limit
-        {
+        if self.state != State::Idle || self.mode_switch.is_some() {
             return;
         }
-        if self.to_worker.send(Job::Unload).is_err() {
-            // The command path reports a dead worker itself.
-            return;
-        }
-        self.models_unloaded = true;
-        dlog!(
-            "Speech model idle for {} min: freeing its memory (unload_after = {})",
-            limit.as_secs() / 60,
-            self.settings.unload_after.as_str()
+        let idle = idle_languages(
+            limit,
+            (!self.models_unloaded).then(|| self.last_activity.elapsed()),
+            self.loaded_persian_model
+                .map(|_| self.persian_last_activity.elapsed()),
         );
-        self.sync_tray();
-        self.refresh_settings();
+        let mut freed = false;
+        if idle.contains(&crate::config::Language::English) {
+            if self
+                .to_worker
+                .send(Job::Unload(crate::config::Language::English))
+                .is_err()
+            {
+                // The command path reports a dead worker itself.
+                return;
+            }
+            self.models_unloaded = true;
+            freed = true;
+            dlog!(
+                "English speech model idle for {} min: freeing its memory (unload_after = {})",
+                limit.as_secs() / 60,
+                self.settings.unload_after.as_str()
+            );
+        }
+        if idle.contains(&crate::config::Language::Persian) {
+            if self
+                .to_worker
+                .send(Job::Unload(crate::config::Language::Persian))
+                .is_err()
+            {
+                return;
+            }
+            self.loaded_persian_model = None;
+            freed = true;
+            dlog!(
+                "Persian speech model idle for {} min: freeing its memory (unload_after = {})",
+                limit.as_secs() / 60,
+                self.settings.unload_after.as_str()
+            );
+        }
+        if freed {
+            self.sync_tray();
+            self.refresh_settings();
+        }
     }
 
     /// Switch to a Persian Nano update that finished downloading, between
@@ -1637,9 +1929,8 @@ impl DaemonApp {
         {
             return;
         }
-        let selection = crate::config::effective_selection(&self.settings);
-        if self.models_unloaded
-            || self.loaded_asr_model != Some(crate::config::SpeechModel::PersianNano)
+        let selection = self.settings.persian.selection();
+        if self.loaded_persian_model != Some(crate::config::SpeechModel::PersianNano)
             || selection.model != crate::config::ModelChoice::PersianNano
         {
             // Not in memory now: the next load picks the new files.
@@ -1653,6 +1944,24 @@ impl DaemonApp {
     /// back first. The audio queues behind the load, so nothing is lost; the
     /// slower first result is logged and shown.
     fn reload_if_unloaded(&mut self) {
+        if self.active_language == crate::config::Language::Persian {
+            self.persian_last_activity = Instant::now();
+            let unloaded =
+                self.loaded_persian_model != self.settings.persian.selection().model.batch_model();
+            // Always sent: a no-op when loaded, and a retry after a failed load.
+            self.load_persian(unloaded);
+            if unloaded {
+                dlog!(
+                    "warning: fallback: true; the Persian speech model is not in memory (freed after idling or not loaded at start); loading it before transcribing this recording"
+                );
+                crate::notify::show(
+                    crate::notify::Kind::Info,
+                    "dictate: loading the Persian speech model",
+                    "Keep talking: your words are recorded and typed once it has loaded (a few seconds).",
+                );
+            }
+            return;
+        }
         self.last_activity = Instant::now();
         if !self.models_unloaded {
             return;
@@ -1663,12 +1972,12 @@ impl DaemonApp {
         }
         self.models_unloaded = false;
         dlog!(
-            "warning: fallback: true; speech model was freed after idling, reloading it before transcribing this recording"
+            "warning: fallback: true; the English speech model is not in memory (freed after idling or not loaded at start); loading it before transcribing this recording"
         );
         crate::notify::show(
             crate::notify::Kind::Info,
             "dictate: loading the speech model",
-            "It was freed after idling. Keep talking: your words are recorded and typed once it has loaded (a few seconds).",
+            "Keep talking: your words are recorded and typed once it has loaded (a few seconds).",
         );
     }
 
@@ -1683,16 +1992,36 @@ impl DaemonApp {
         self.sync_tray();
     }
 
-    fn switch_mode(&mut self, mode: crate::config::DictationMode) {
-        let current = crate::config::effective_selection(&self.settings);
-        match crate::config::Selection::new(mode, current.model) {
-            Ok(target) => self.switch_selection(target),
-            Err(message) => crate::notify::show(crate::notify::Kind::Info, "dictate", &message),
+    /// Switch `language` to `mode` with the model last used in it.
+    fn switch_mode(
+        &mut self,
+        language: crate::config::Language,
+        mode: crate::config::DictationMode,
+    ) {
+        if language == crate::config::Language::Persian {
+            match self.settings.persian.for_mode(mode) {
+                Ok(target) => self.switch_selection(target),
+                Err(message) => crate::notify::show(crate::notify::Kind::Info, "dictate", &message),
+            }
+            return;
         }
+        let (target, fallback) =
+            crate::config::Selection::for_mode(mode, self.settings.mode_models);
+        if let Some(fallback) = fallback {
+            dlog!(
+                "warning: fallback: true; attempted={} mode={}; fallback={}; reason=unavailable on this platform",
+                fallback.remembered.as_str(),
+                mode.as_str(),
+                fallback.used.as_str()
+            );
+            crate::notify::show(crate::notify::Kind::Info, "dictate", &fallback.message());
+        }
+        self.switch_selection(target);
     }
 
+    /// Switch the model's language to `model`, keeping its mode when it can.
     fn switch_speech_model(&mut self, model: crate::config::ModelChoice) {
-        let target = crate::config::effective_selection(&self.settings).with_model(model);
+        let target = self.profile_selection(model.language()).with_model(model);
         self.switch_selection(target);
     }
 
@@ -1707,7 +2036,9 @@ impl DaemonApp {
             );
             return;
         }
-        if let Err(message) = crate::config::Selection::new(target.mode, target.model) {
+        if let Err(message) =
+            crate::config::Selection::for_language(target.language(), target.mode, target.model)
+        {
             crate::notify::show(crate::notify::Kind::Error, "dictate", &message);
             return;
         }
@@ -1717,6 +2048,10 @@ impl DaemonApp {
                 "dictate",
                 "Moonshine's runtime is available only on Linux x86_64/arm64",
             );
+            return;
+        }
+        if target.language() == crate::config::Language::Persian {
+            self.switch_persian(target);
             return;
         }
         let mut proposed = self.settings.clone();
@@ -1732,12 +2067,35 @@ impl DaemonApp {
         if target == crate::config::effective_selection(&self.settings) && !self.live_fallback {
             return;
         }
-        if !self.current_mode().is_streaming()
+        if !self.english_mode().is_streaming()
             && target.model.batch_model().is_some()
             && self.loaded_asr_model == target.model.batch_model()
             && !switch_needs_download(target, self.loaded_asr_model)
         {
             self.complete_switch(target);
+            return;
+        }
+        self.begin_switch(target);
+    }
+
+    /// Switch the Persian profile. A model that is not in memory needs no
+    /// load now (it loads at start or on first use); a mode change keeps the
+    /// loaded model; anything else loads off-thread and swaps in.
+    fn switch_persian(&mut self, target: SwitchTarget) {
+        let current = self.settings.persian.selection();
+        if target == current {
+            return;
+        }
+        if switch_needs_download(target, self.loaded_persian_model) {
+            self.begin_switch(target);
+            return;
+        }
+        let resident = self.loaded_persian_model.is_some();
+        if !resident || target.model == current.model {
+            self.complete_switch(target);
+            if !resident && self.settings.load_models_at_start && self.settings.persian.enabled() {
+                self.load_persian(false);
+            }
             return;
         }
         self.begin_switch(target);
@@ -1750,6 +2108,7 @@ impl DaemonApp {
         self.mode_switch = Some(ModelSwitch {
             target,
             downloading: download_first,
+            first_use: false,
         });
         self.sync_tray();
         let previous = self.settings.mode;
@@ -1784,13 +2143,18 @@ impl DaemonApp {
     /// settings, save, and confirm. The previous setting is untouched on
     /// every failure path, so reaching here means the switch landed.
     fn complete_switch(&mut self, target: SwitchTarget) {
-        let previous = crate::config::effective_selection(&self.settings);
+        let language = target.language();
+        let previous = self.profile_selection(language);
         target.apply(&mut self.settings);
-        crate::config::refresh_selection(self.settings.mode, self.settings.model);
-        self.loaded_asr_model = target.model.batch_model();
-        self.live_fallback = false;
+        if language == crate::config::Language::English {
+            crate::config::refresh_selection(self.settings.mode, self.settings.model);
+            self.loaded_asr_model = target.model.batch_model();
+            self.live_fallback = false;
+        }
         self.report_save_error(crate::config::save(&self.settings));
-        let change = if previous.model != target.model && previous.mode != target.mode {
+        let change = if language == crate::config::Language::Persian
+            || (previous.model != target.model && previous.mode != target.mode)
+        {
             crate::tray::SettingsChange::Selection(target)
         } else if previous.model != target.model {
             crate::tray::SettingsChange::SpeechModel(target.model)
@@ -1798,8 +2162,14 @@ impl DaemonApp {
             crate::tray::SettingsChange::Mode(target.mode)
         };
         // The switch made dictation unavailable: say plainly it's back.
-        let body = if previous == target && target.model == crate::config::ModelChoice::PersianNano
-        {
+        let first_use = self
+            .mode_switch
+            .as_ref()
+            .is_some_and(|switch| switch.first_use);
+        let body = if first_use {
+            dlog!("{} downloaded and loaded", target.model.as_str());
+            format!("{} is ready", target.model.display_name())
+        } else if previous == target && target.model == crate::config::ModelChoice::PersianNano {
             // Nothing was chosen: a background update replaced the model.
             dlog!("Persian Nano updated");
             "Persian Nano was updated".to_string()
@@ -1814,7 +2184,7 @@ impl DaemonApp {
         );
         self.mode_switch = None;
         self.sync_tray();
-        start_persian_nano_update(self.loaded_asr_model);
+        start_persian_nano_update(self.persian_model_in_use());
     }
 
     /// Log + notify a start request refused while a mode switch loads, and
@@ -1862,8 +2232,8 @@ impl DaemonApp {
             return Ok(());
         }
         let proxy = self.menu_proxy.clone();
-        let tap = crate::modtap::ModifierTap::start(move |event| {
-            if proxy.send_event(UserEvent::Chord(event)).is_err() {
+        let tap = crate::modtap::ModifierTap::start(move |language, event| {
+            if proxy.send_event(UserEvent::Chord(language, event)).is_err() {
                 dlog!(
                     "dictate: modifier-key listener: the event loop is closed; dropping a chord event"
                 );
@@ -1873,18 +2243,35 @@ impl DaemonApp {
         Ok(())
     }
 
+    /// The keys to request for each language with a shortcut: the current
+    /// ones, or the pending choice for the language being changed.
     #[cfg(target_os = "linux")]
-    fn start_wayland_shortcut(&mut self, preferred: &str) {
+    fn wayland_preferred(&self) -> Vec<(crate::config::Language, String)> {
+        crate::config::Language::ALL
+            .into_iter()
+            .filter_map(|language| {
+                let display = match &self.pending_wayland_shortcut {
+                    Some((pending, display)) if *pending == language => display.clone(),
+                    _ => self.hotkey_display[language as usize].clone(),
+                };
+                (!crate::hotkey::is_off(&display)).then_some((language, display))
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_wayland_shortcut(&mut self) {
         self.wayland_generation = self.wayland_generation.wrapping_add(1);
         let generation = self.wayland_generation;
         self.wayland_portal_ready = false;
         self.wayland_shortcut_status = Some("Connecting to the desktop shortcut service…".into());
         self.press_started = None;
+        self.press_language = None;
         let proxy = self.menu_proxy.clone();
         // The new worker waits for the old session to close, off the UI thread.
         let previous = self.wayland_portal.take();
         self.wayland_portal = Some(crate::wayland_shortcut::Portal::start(
-            preferred.to_string(),
+            self.wayland_preferred(),
             previous,
             move |event| {
                 let _ = proxy.send_event(UserEvent::WaylandShortcut(generation, event));
@@ -1897,37 +2284,55 @@ impl DaemonApp {
         if !self.wayland_portal_ready || !crate::hotkey::hyprland_session() {
             return;
         }
-        self.wayland_shortcut_status = Some(
-            match crate::wayland_shortcut::hyprland::active(&self.hotkey_display) {
-                Ok(true) => format!(
-                    "Active: {} · tap to toggle, hold to talk",
-                    self.hotkey_display
-                ),
-                Ok(false) => {
-                    "Desktop service connected. Choose Enable shortcut to bind the selected keys."
-                        .into()
+        let lines: Vec<String> = crate::config::Language::ALL
+            .into_iter()
+            .filter(|language| !crate::hotkey::is_off(&self.hotkey_display[*language as usize]))
+            .map(|language| {
+                let display = &self.hotkey_display[language as usize];
+                let name = language.display_name();
+                match crate::wayland_shortcut::hyprland::active(language, display) {
+                    Ok(true) => format!("{name}: active, {display} · tap to toggle, hold to talk"),
+                    Ok(false) => format!(
+                        "{name}: desktop service connected. Choose Enable shortcut to bind the selected keys."
+                    ),
+                    Err(err) => format!("{name}: desktop service connected. {err:#}"),
                 }
-                Err(err) => format!("Desktop service connected. {err:#}"),
-            },
-        );
+            })
+            .collect();
+        self.wayland_shortcut_status = Some(lines.join("\n"));
     }
 
     #[cfg(target_os = "linux")]
     fn handle_wayland_shortcut(&mut self, event: crate::wayland_shortcut::Event) {
         use crate::wayland_shortcut::Event;
         match event {
-            Event::Ready(trigger) => {
+            Event::Ready(triggers) => {
                 self.wayland_portal_ready = true;
-                if !crate::hotkey::hyprland_session()
-                    && let Some(display) = self.pending_wayland_shortcut.take()
+                if crate::hotkey::hyprland_session()
+                    && std::mem::take(&mut self.hyprland_install_after_ready)
+                    && let Some((language, display)) = self.pending_wayland_shortcut.take()
+                {
+                    self.spawn_hyprland_install(language, &display);
+                } else if !crate::hotkey::hyprland_session()
+                    && let Some((language, display)) = self.pending_wayland_shortcut.take()
                 {
                     self.shortcut_busy = false;
-                    self.finish_hotkey_switch(&display);
+                    self.finish_hotkey_switch(language, &display);
                 }
-                self.wayland_shortcut_status = Some(match trigger {
-                    Some(trigger) => format!("Desktop shortcut: {trigger} · tap to toggle, hold to talk"),
-                    None => "Desktop action registered; assign its keys in your desktop's Keyboard Shortcuts settings.".into(),
-                });
+                let lines: Vec<String> = triggers
+                    .into_iter()
+                    .map(|(language, trigger)| match trigger {
+                        Some(trigger) => format!(
+                            "{} shortcut: {trigger} · tap to toggle, hold to talk",
+                            language.display_name()
+                        ),
+                        None => format!(
+                            "{} action registered; assign its keys in your desktop's Keyboard Shortcuts settings.",
+                            language.display_name()
+                        ),
+                    })
+                    .collect();
+                self.wayland_shortcut_status = Some(lines.join("\n"));
                 self.update_wayland_shortcut_status();
                 dlog!(
                     "Wayland shortcut: {}",
@@ -1944,8 +2349,12 @@ impl DaemonApp {
                     drop(self.handle_command(Command::Cancel));
                 }
                 self.press_started = None;
+                self.press_language = None;
                 self.tap_armed = false;
-                if !crate::hotkey::hyprland_session() || self.pending_wayland_shortcut.is_none() {
+                if !crate::hotkey::hyprland_session()
+                    || self.pending_wayland_shortcut.is_none()
+                    || std::mem::take(&mut self.hyprland_install_after_ready)
+                {
                     self.shortcut_busy = false;
                     self.pending_wayland_shortcut = None;
                 }
@@ -1956,25 +2365,42 @@ impl DaemonApp {
                 dlog!("Wayland shortcut: {message}");
                 self.last_shortcut_error = Some(message);
             }
-            Event::Trigger(state) => {
+            Event::Trigger(language, state) => {
                 if self.wayland_portal_ready {
-                    self.handle_trigger(state);
+                    self.handle_trigger(state, language);
                 }
             }
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn switch_wayland_shortcut(&mut self, display: &str) {
+    fn switch_wayland_shortcut(&mut self, language: crate::config::Language, display: &str) {
+        if crate::hotkey::is_off(display) {
+            // Re-register without the Persian action; nothing to bind.
+            self.hotkey_display[language as usize] = display.to_string();
+            self.start_wayland_shortcut();
+            self.finish_hotkey_switch(language, display);
+            return;
+        }
         if let Err(err) = crate::wayland_shortcut::hyprland::shortcut(display) {
             self.shortcut_failed(display, &format!("{err:#}"));
             return;
         }
         self.last_shortcut_error = None;
-        if !self.wayland_portal_ready {
-            self.pending_wayland_shortcut = Some(display.to_string());
+        // A newly enabled action must be registered before it can be bound.
+        let registered = !crate::hotkey::is_off(&self.hotkey_display[language as usize]);
+        if crate::hotkey::hyprland_session() && !registered {
+            // Register the action, then bind its keys once the portal is ready.
+            self.pending_wayland_shortcut = Some((language, display.to_string()));
             self.shortcut_busy = true;
-            self.start_wayland_shortcut(display);
+            self.hyprland_install_after_ready = true;
+            self.start_wayland_shortcut();
+            return;
+        }
+        if !self.wayland_portal_ready {
+            self.pending_wayland_shortcut = Some((language, display.to_string()));
+            self.shortcut_busy = true;
+            self.start_wayland_shortcut();
             // On Hyprland enabling the physical key is a separate step after
             // the action is registered; do not save an unbound selection.
             if crate::hotkey::hyprland_session() {
@@ -1988,29 +2414,107 @@ impl DaemonApp {
             return;
         }
         if crate::hotkey::hyprland_session() {
-            self.shortcut_busy = true;
-            self.pending_wayland_shortcut = Some(display.to_string());
-            self.wayland_shortcut_status =
-                Some("Checking and applying the Hyprland shortcut…".into());
-            let display = display.to_string();
-            let proxy = self.menu_proxy.clone();
-            std::thread::spawn(move || {
-                let result = crate::wayland_shortcut::hyprland::install(&display)
-                    .map_err(|err| format!("{err:#}"));
-                let _ = proxy.send_event(UserEvent::WaylandShortcutInstalled(display, result));
-            });
+            self.spawn_hyprland_install(language, display);
         } else {
-            self.pending_wayland_shortcut = Some(display.to_string());
+            self.pending_wayland_shortcut = Some((language, display.to_string()));
             self.shortcut_busy = true;
-            self.start_wayland_shortcut(display);
+            self.start_wayland_shortcut();
         }
     }
 
-    /// Switch the global shortcut to `display`: the new trigger is made
-    /// working first (so a failure keeps the old one), then the old one is
-    /// removed and the settings saved. Failures notify and keep the old
-    /// shortcut checked.
-    fn switch_hotkey(&mut self, display: &str) {
+    /// Check, bind and verify `language`'s Hyprland shortcut off-thread; the
+    /// outcome arrives as [`UserEvent::WaylandShortcutInstalled`].
+    #[cfg(target_os = "linux")]
+    fn spawn_hyprland_install(&mut self, language: crate::config::Language, display: &str) {
+        self.shortcut_busy = true;
+        self.pending_wayland_shortcut = Some((language, display.to_string()));
+        self.wayland_shortcut_status = Some("Checking and applying the Hyprland shortcut…".into());
+        let display = display.to_string();
+        let proxy = self.menu_proxy.clone();
+        std::thread::spawn(move || {
+            let result = crate::wayland_shortcut::hyprland::install(language, &display)
+                .map_err(|err| format!("{err:#}"));
+            let _ = proxy.send_event(UserEvent::WaylandShortcutInstalled(
+                language, display, result,
+            ));
+        });
+    }
+
+    /// Make `language`'s trigger `trigger` (`None`: no shortcut). The new one
+    /// is registered first, so a failure keeps the old one; then the old one
+    /// is removed.
+    fn install_trigger(
+        &mut self,
+        language: crate::config::Language,
+        trigger: Option<crate::hotkey::Trigger>,
+    ) -> Result<(), String> {
+        let index = language as usize;
+        let old_key = self.hotkeys[index];
+        let new_key = match trigger {
+            Some(crate::hotkey::Trigger::Key(new_key)) => {
+                if self._hotkey_manager.is_none() {
+                    self._hotkey_manager =
+                        Some(GlobalHotKeyManager::new().map_err(|err| format!("{err}"))?);
+                }
+                let Some(manager) = &self._hotkey_manager else {
+                    return Err("the hotkey manager is gone".to_string());
+                };
+                if old_key != Some(new_key) {
+                    manager.register(new_key).map_err(|err| format!("{err}"))?;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(tap) = &self.modifier_tap {
+                    tap.set_chord(language, None);
+                }
+                Some(new_key)
+            }
+            Some(crate::hotkey::Trigger::Chord(chord)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.ensure_modifier_tap()?;
+                    if let Some(tap) = &self.modifier_tap {
+                        tap.set_chord(language, Some(chord));
+                    }
+                    None
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = chord;
+                    // Unreachable: resolve rejects chords on other systems.
+                    return Err(
+                        "Shortcuts with only modifier keys work only on macOS. Add a key, for example Ctrl+Alt+Space."
+                            .to_string(),
+                    );
+                }
+            }
+            None => {
+                #[cfg(target_os = "macos")]
+                if let Some(tap) = &self.modifier_tap {
+                    tap.set_chord(language, None);
+                }
+                None
+            }
+        };
+        // The new trigger works: drop the old key, if it changed.
+        if let Some(old) = old_key
+            && Some(old) != new_key
+            && let Some(manager) = &self._hotkey_manager
+            && let Err(err) = manager.unregister(old)
+        {
+            dlog!(
+                "error: Could not unregister the {} shortcut {}: {err}",
+                language.display_name(),
+                self.hotkey_display[index]
+            );
+        }
+        self.hotkeys[index] = new_key;
+        Ok(())
+    }
+
+    /// Switch `language`'s shortcut to `display` (`"off"` turns the Persian
+    /// one off). The two languages can't share keys. Failures notify and keep
+    /// the old shortcut.
+    fn switch_hotkey(&mut self, language: crate::config::Language, display: &str) {
         if self.state != State::Idle || self.shortcut_busy {
             self.shortcut_failed(
                 display,
@@ -2018,110 +2522,90 @@ impl DaemonApp {
             );
             return;
         }
-        #[cfg(target_os = "linux")]
-        if crate::hotkey::wayland_session() {
-            self.switch_wayland_shortcut(display);
+        let off = crate::hotkey::is_off(display);
+        if off && language == crate::config::Language::English {
+            self.shortcut_failed(display, "The English shortcut can't be turned off.");
             return;
         }
-        if display == self.hotkey_display {
+        let other = match language {
+            crate::config::Language::English => crate::config::Language::Persian,
+            crate::config::Language::Persian => crate::config::Language::English,
+        };
+        let other_display = &self.hotkey_display[other as usize];
+        if !off
+            && !crate::hotkey::is_off(other_display)
+            && crate::config_cli::same_shortcut(display, other_display)
+        {
+            let message = format!(
+                "The {} shortcut already uses these keys; choose another one.",
+                other.display_name()
+            );
+            self.shortcut_failed(display, &message);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::hotkey::wayland_session() {
+            self.switch_wayland_shortcut(language, display);
+            return;
+        }
+        if display == self.hotkey_display[language as usize] {
             self.last_shortcut_error = None;
             return;
         }
-        let mac = cfg!(target_os = "macos");
-        let config = match crate::hotkey::resolve_file_hotkey(display, mac) {
-            Ok(config) => config,
-            Err(message) => {
-                self.shortcut_failed(display, &message);
-                return;
+        let trigger = if off {
+            None
+        } else {
+            match crate::hotkey::resolve_file_hotkey(display, cfg!(target_os = "macos")) {
+                Ok(config) => Some(config.trigger),
+                Err(message) => {
+                    self.shortcut_failed(display, &message);
+                    return;
+                }
             }
         };
-        match config.trigger {
-            crate::hotkey::Trigger::Key(new_key) => {
-                if self._hotkey_manager.is_none() {
-                    match GlobalHotKeyManager::new() {
-                        Ok(manager) => self._hotkey_manager = Some(manager),
-                        Err(err) => {
-                            self.shortcut_failed(display, &format!("{err}"));
-                            return;
-                        }
-                    }
-                }
-                let Some(manager) = &self._hotkey_manager else {
-                    self.shortcut_failed(display, "the hotkey manager is gone");
-                    return;
-                };
-                if let Err(err) = manager.register(new_key) {
-                    self.shortcut_failed(display, &format!("{err}"));
-                    return;
-                }
-                // The new key works: drop the old chord, then the old key.
-                #[cfg(target_os = "macos")]
-                if let Some(tap) = &self.modifier_tap {
-                    tap.set_chord(None);
-                }
-                if let Some(old) = self.hotkey
-                    && let Err(err) = manager.unregister(old)
-                {
-                    dlog!(
-                        "error: Could not unregister shortcut {}: {err}",
-                        self.hotkey_display
-                    );
-                }
-                self.hotkey = Some(new_key);
-                self.finish_hotkey_switch(display);
-            }
-            crate::hotkey::Trigger::Chord(new_chord) => {
-                #[cfg(target_os = "macos")]
-                {
-                    if let Err(message) = self.ensure_modifier_tap() {
-                        self.shortcut_failed(display, &message);
-                        return;
-                    }
-                    if let Some(tap) = &self.modifier_tap {
-                        tap.set_chord(Some(new_chord));
-                    }
-                    // The new chord works: drop the old key, if any.
-                    if let Some(old) = self.hotkey
-                        && let Some(manager) = &self._hotkey_manager
-                        && let Err(err) = manager.unregister(old)
-                    {
-                        dlog!(
-                            "error: Could not unregister shortcut {}: {err}",
-                            self.hotkey_display
-                        );
-                    }
-                    self.hotkey = None;
-                    self.finish_hotkey_switch(display);
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = new_chord;
-                    // Unreachable: resolve rejects chords on other systems.
-                    self.shortcut_failed(
-                        display,
-                        "Shortcuts with only modifier keys work only on macOS. Add a key, for example Ctrl+Alt+Space.",
-                    );
-                }
-            }
+        match self.install_trigger(language, trigger) {
+            Ok(()) => self.finish_hotkey_switch(language, display),
+            Err(message) => self.shortcut_failed(display, &message),
         }
     }
 
     /// Save a successful shortcut switch, clear the press state, log and
-    /// confirm it.
-    fn finish_hotkey_switch(&mut self, display: &str) {
-        self.hotkey_display = display.to_string();
+    /// confirm it. Turning the Persian shortcut off frees its model; turning
+    /// it on loads it when models load at start.
+    fn finish_hotkey_switch(&mut self, language: crate::config::Language, display: &str) {
+        self.hotkey_display[language as usize] = display.to_string();
         self.press_started = None;
+        self.press_language = None;
         self.tap_armed = false;
         self.chord_started_recording = false;
         self.last_shortcut_error = None;
-        self.settings.hotkey = display.to_string();
+        match language {
+            crate::config::Language::English => self.settings.hotkey = display.to_string(),
+            crate::config::Language::Persian => {
+                self.settings.persian.hotkey = display.to_string();
+                if !self.settings.persian.enabled() {
+                    if self.loaded_persian_model.take().is_some()
+                        && self
+                            .to_worker
+                            .send(Job::Unload(crate::config::Language::Persian))
+                            .is_err()
+                    {
+                        dlog!("error: Could not ask the worker to free the Persian model");
+                    }
+                } else if self.settings.load_models_at_start && self.loaded_persian_model.is_none()
+                {
+                    self.load_persian(false);
+                }
+            }
+        }
         self.report_save_error(crate::config::save(&self.settings));
         dlog!(
-            "Hotkey: {} (tap to toggle, hold to talk)",
+            "{} shortcut: {} (tap to toggle, hold to talk)",
+            language.display_name(),
             crate::hotkey::shortcut_label(display, cfg!(target_os = "macos"))
         );
         Self::confirm_settings_change(
-            &crate::tray::SettingsChange::Shortcut(display.to_string()),
+            &crate::tray::SettingsChange::Shortcut(language, display.to_string()),
             false,
         );
         self.sync_tray();
@@ -2306,7 +2790,7 @@ impl DaemonApp {
                     crate::config_cli::validate_mic(id, &self.mic_session.list_microphones()?)?;
                 }
             }
-            SelectMode(_) | SelectSpeechModel(_) => {
+            SelectMode(..) | SelectSpeechModel(_) => {
                 anyhow::ensure!(
                     !self.worker.is_finished(),
                     "Transcription worker stopped; restart the daemon"
@@ -2333,14 +2817,18 @@ impl DaemonApp {
                     );
                 }
             }
-            SelectShortcut(value) => {
-                crate::config_cli::parse("shortcut", value)?;
+            SelectShortcut(language, value) => {
+                let key = match language {
+                    crate::config::Language::English => "shortcut",
+                    crate::config::Language::Persian => "persian-shortcut",
+                };
+                crate::config_cli::parse(key, value)?;
             }
             _ => {}
         }
-        let selection = matches!(action, SelectMode(_) | SelectSpeechModel(_));
+        let selection = matches!(action, SelectMode(..) | SelectSpeechModel(_));
         let configure = matches!(action, ConfigureShortcut);
-        let shortcut = matches!(action, SelectShortcut(_));
+        let shortcut = matches!(action, SelectShortcut(..));
         let autostart = matches!(action, SetAutostart(_));
         self.settings_save_error = None;
         self.apply_page_action_inner(action);
@@ -2374,11 +2862,11 @@ impl DaemonApp {
             PageAction::SelectMic(id) => self.switch_microphone(&id),
             PageAction::RefreshMics => self.refresh_microphones(),
             PageAction::RefreshBinds => self.refresh_hyprland_binds(),
-            PageAction::SelectMode(mode) => self.switch_mode(mode),
+            PageAction::SelectMode(language, mode) => self.switch_mode(language, mode),
             PageAction::SelectSpeechModel(model) => self.switch_speech_model(model),
             PageAction::SelectInferenceThreads(threads) => self.switch_inference_threads(threads),
             PageAction::SelectUnloadAfter(choice) => self.switch_unload_after(choice),
-            PageAction::SelectShortcut(display) => self.switch_hotkey(&display),
+            PageAction::SelectShortcut(language, display) => self.switch_hotkey(language, &display),
             PageAction::ConfigureShortcut =>
             {
                 #[cfg(target_os = "linux")]
@@ -2389,6 +2877,7 @@ impl DaemonApp {
             PageAction::SetSounds(on) => self.set_sounds(on),
             PageAction::SetNotifications(on) => self.set_notifications(on),
             PageAction::SetGpu(on) => self.set_gpu(on),
+            PageAction::SetLoadAtStart(on) => self.set_load_at_start(on),
             PageAction::SetAutostart(on) => self.apply_autostart(on),
             PageAction::OpenLog => self.open_daemon_log(),
             PageAction::OpenReleases => self.open_releases(),
@@ -2490,6 +2979,9 @@ impl DaemonApp {
         match self.mic_session.start(mic.as_deref()) {
             Ok(started) => {
                 self.active_mic = Some(started.mic_name().to_string());
+                if self.to_worker.send(Job::Use(self.active_language)).is_err() {
+                    dlog!("error: Could not tell the worker which language is recording");
+                }
                 self.reload_if_unloaded();
                 match self.current_mode() {
                     crate::config::Mode::Pauses => self.start_pauses_feeder(&started),
@@ -2762,7 +3254,7 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
             self.refresh_microphones();
             match crate::tray::build_tray(
                 self.state,
-                crate::config::effective_selection(&self.settings),
+                &self.tray_choices(),
                 self.settings.inference_threads,
                 self.settings.unload_after,
                 self.tray_mic().as_deref(),
@@ -2836,15 +3328,18 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             #[cfg(unix)]
-            UserEvent::Command(cmd, reply_tx) => {
-                let reply = self.handle_command(cmd);
+            UserEvent::Command(cmd, language, reply_tx) => {
+                let reply = self.handle_command_for(cmd, language);
                 if reply_tx.send(reply).is_err() {
                     dlog!("error: Could not reply to a daemon client: the connection closed");
                 }
             }
             UserEvent::WorkerDone => {
                 self.busy_notice = None;
-                self.last_activity = Instant::now();
+                match self.active_language {
+                    crate::config::Language::English => self.last_activity = Instant::now(),
+                    crate::config::Language::Persian => self.persian_last_activity = Instant::now(),
+                }
                 self.state = State::Idle;
                 self.tap_armed = false;
                 self.sync_tray();
@@ -2855,10 +3350,15 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                 // ignored.
                 if let Some(target) = self.mode_switch.as_ref().map(|switch| switch.target) {
                     // The swap put a freshly loaded model in the worker.
-                    self.models_unloaded = false;
-                    self.last_activity = Instant::now();
+                    if target.language() == crate::config::Language::Persian {
+                        self.loaded_persian_model = target.model.batch_model();
+                        self.persian_last_activity = Instant::now();
+                    } else {
+                        self.models_unloaded = false;
+                        self.last_activity = Instant::now();
+                    }
                     self.complete_switch(target);
-                    delete_replaced_persian_models(self.loaded_asr_model);
+                    delete_replaced_persian_models(self.loaded_persian_model);
                 }
                 self.refresh_settings();
             }
@@ -2869,14 +3369,14 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                 self.refresh_settings();
             }
             UserEvent::HotKey(event) => self.handle_hotkey(event),
-            UserEvent::Chord(event) => self.handle_chord(event),
+            UserEvent::Chord(language, event) => self.handle_chord(event, language),
             UserEvent::Menu(event) => self.handle_menu(event, event_loop),
             UserEvent::OpenSettings => self.open_settings(event_loop),
             UserEvent::SettingsRefresh => self.refresh_settings(),
             UserEvent::IdleTick => {
                 self.install_persian_nano_update();
                 if nano_update_failed().is_some() {
-                    start_persian_nano_update(self.loaded_asr_model);
+                    start_persian_nano_update(self.persian_model_in_use());
                 }
                 self.check_idle_unload();
             }
@@ -2888,7 +3388,7 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                 }
             }
             #[cfg(target_os = "linux")]
-            UserEvent::WaylandShortcutInstalled(display, result) => {
+            UserEvent::WaylandShortcutInstalled(language, display, result) => {
                 self.shortcut_busy = false;
                 self.pending_wayland_shortcut = None;
                 match result {
@@ -2897,7 +3397,7 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                             "Hyprland shortcut configured; previous config backed up to {}",
                             backup.display()
                         );
-                        self.finish_hotkey_switch(&display);
+                        self.finish_hotkey_switch(language, &display);
                     }
                     Err(err) => self.shortcut_failed(&display, &err),
                 }
@@ -2918,6 +3418,7 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
             UserEvent::SetShortcut(display, reply) => {
                 let message = self
                     .apply_page_action(crate::settings_ui::page::PageAction::SelectShortcut(
+                        crate::config::Language::English,
                         display,
                     ))
                     .unwrap_or_else(|error| {
@@ -2929,6 +3430,33 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
             }
         }
     }
+}
+
+/// The languages whose models have been idle for at least `limit`, each
+/// on its own clock. `None`: that language's model is not in memory.
+fn idle_languages(
+    limit: Duration,
+    english_idle: Option<Duration>,
+    persian_idle: Option<Duration>,
+) -> Vec<crate::config::Language> {
+    [
+        (crate::config::Language::English, english_idle),
+        (crate::config::Language::Persian, persian_idle),
+    ]
+    .into_iter()
+    .filter(|(_, idle)| idle.is_some_and(|idle| idle >= limit))
+    .map(|(language, _)| language)
+    .collect()
+}
+
+/// Whether `language`'s shortcut may act now: any language when idle, only
+/// the active one while a dictation records or transcribes.
+fn accepts_trigger(
+    state: State,
+    active: crate::config::Language,
+    language: crate::config::Language,
+) -> bool {
+    state == State::Idle || language == active
 }
 
 /// Milestone percentages notified during a background model download.
@@ -2955,6 +3483,21 @@ fn download_progress_body(target: SwitchTarget, percent: u64) -> String {
 /// Human name of the selected engine whose assets a switch downloads.
 fn model_download_name(target: SwitchTarget) -> &'static str {
     target.model.display_name()
+}
+
+/// Whether the Persian model's files are on disk (an older Persian Nano that
+/// stands in while its update downloads counts).
+fn persian_files_ready(model: crate::config::SpeechModel) -> bool {
+    match model {
+        crate::config::SpeechModel::PersianNano => {
+            crate::model::persian_nano_model_dir_checked().is_ok()
+                || crate::model::persian_nano_update_pending()
+        }
+        crate::config::SpeechModel::BuzzPersian => {
+            crate::model::buzz_persian_model_dir_checked().is_ok()
+        }
+        _ => true,
+    }
 }
 
 /// Whether a switch must download first. A model that stands in for Persian
@@ -3110,6 +3653,13 @@ fn load_switch_model(
     proxy: &EventLoopProxy<UserEvent>,
     progress: &Mutex<SwitchProgress>,
 ) -> Result<Job, ()> {
+    if target.language() == crate::config::Language::Persian {
+        let model = target
+            .model
+            .batch_model()
+            .expect("Persian models are batch models");
+        return load_asr_for_switch(model).map(|asr| Job::SwapPersian(asr, model));
+    }
     match target.model {
         crate::config::ModelChoice::Nemotron => {
             load_live_for_switch(previous, proxy, progress).map(Job::SwapLive)
@@ -3130,24 +3680,7 @@ fn load_switch_model(
 /// Load one Whole/Pauses speech model. Failures are logged + notified with
 /// the real error (a missing model names its `dictate download` command).
 fn load_asr_for_switch(model: crate::config::SpeechModel) -> Result<crate::asr::Asr, ()> {
-    let loaded = match model {
-        crate::config::SpeechModel::Standard => {
-            crate::model::model_dir_checked().and_then(|dir| crate::asr::Asr::load(&dir))
-        }
-        crate::config::SpeechModel::Fluid => crate::model::fluid_model_dir_checked()
-            .and_then(|dir| crate::asr::Asr::load_fluid(&dir)),
-        crate::config::SpeechModel::FluidPro => {
-            crate::model::fluid_pro_model_dir_checked().and_then(|dir| crate::asr::Asr::load(&dir))
-        }
-        crate::config::SpeechModel::Whisper => crate::model::whisper_model_dir_checked()
-            .and_then(|dir| crate::asr::Asr::load_whisper(&dir)),
-        crate::config::SpeechModel::PersianNano => crate::model::configured_persian_nano_dir()
-            .and_then(|dir| crate::asr::Asr::load_cohere(&dir)),
-        crate::config::SpeechModel::BuzzEnglish => crate::model::buzz_english_model_dir_checked()
-            .and_then(|dir| crate::asr::Asr::load_buzz(&dir)),
-        crate::config::SpeechModel::BuzzPersian => crate::model::buzz_persian_model_dir_checked()
-            .and_then(|dir| crate::asr::Asr::load_buzz(&dir)),
-    };
+    let loaded = crate::asr::Asr::load_model(model);
     match loaded {
         Ok(asr) => Ok(asr),
         Err(err) => {
@@ -3811,7 +4344,17 @@ impl MoonshineRun {
 
 /// The Whole/Pauses speech model, loading it on first need (the tray can
 /// switch a live daemon to pauses without a restart).
-fn ensure_asr(models: &mut WorkerModels) -> anyhow::Result<&mut crate::asr::Asr> {
+fn ensure_asr(
+    models: &mut WorkerModels,
+    language: crate::config::Language,
+) -> anyhow::Result<&mut crate::asr::Asr> {
+    if language == crate::config::Language::Persian {
+        return models.persian.as_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "The Persian speech model is not loaded; see the earlier error, or choose a Persian model in Settings"
+            )
+        });
+    }
     if models.asr.is_none() {
         let start = Instant::now();
         let asr = crate::asr::Asr::load_configured()?;
@@ -3852,6 +4395,7 @@ fn transcribe_worker(
     rx: mpsc::Receiver<Job>,
     proxy: EventLoopProxy<UserEvent>,
     mut models: WorkerModels,
+    initially_unloaded: Option<ResidentModel>,
 ) {
     let mut typer = crate::typer::Typer::new(true);
     if let Err(err) = &typer {
@@ -3869,8 +4413,14 @@ fn transcribe_worker(
     // Per-recording live and Moonshine state.
     let mut live = LiveRun::new();
     let mut moonshine = MoonshineRun::default();
-    // The engine freed by an idle unload, until a reload or swap replaces it.
-    let mut unloaded: Option<ResidentModel> = None;
+    // The English engine freed by an idle unload (or not loaded at
+    // startup), until a reload or swap replaces it.
+    let mut unloaded: Option<ResidentModel> = initially_unloaded;
+    // Nemotron passed its speed check (at startup or on a switch). A Live
+    // model first loaded on first use skips it, which is logged and shown.
+    let mut live_speed_checked = models.live.is_some() || initially_unloaded.is_none();
+    // The language of the current recording's Whole/Pauses jobs.
+    let mut active = crate::config::Language::English;
     let worker_done =
         |proxy: &EventLoopProxy<UserEvent>| proxy.send_event(UserEvent::WorkerDone).is_err();
     'worker: loop {
@@ -3889,7 +4439,7 @@ fn transcribe_worker(
         }
         match job {
             Job::Full(samples) => {
-                match ensure_asr(&mut models) {
+                match ensure_asr(&mut models, active) {
                     Ok(asr) => transcribe_full(&samples, asr, typer.as_mut()),
                     Err(err) => {
                         dlog!("error: {err:#}");
@@ -3909,7 +4459,7 @@ fn transcribe_worker(
                 let seq = segments;
                 let seconds = segment.audio.len() as f32 / 16_000.0;
                 let context_s = segment.context.len() as f32 / 16_000.0;
-                let asr = match ensure_asr(&mut models) {
+                let asr = match ensure_asr(&mut models, active) {
                     Ok(asr) => asr,
                     Err(err) => {
                         dlog!("error: {err:#}");
@@ -4285,13 +4835,60 @@ fn transcribe_worker(
                     break;
                 }
             }
-            Job::Unload => {
+            Job::Use(language) => active = language,
+            Job::Unload(crate::config::Language::English) => {
                 if let Some(kind) = models.resident() {
                     live.reset();
                     moonshine.reset();
-                    models.unload();
+                    models.unload_english();
                     unloaded = Some(kind);
-                    dlog!("Speech model unloaded ({kind:?}); the next recording reloads it");
+                    dlog!(
+                        "English speech model unloaded ({kind:?}); the next English recording reloads it"
+                    );
+                }
+            }
+            Job::Unload(crate::config::Language::Persian) => {
+                if models.unload_persian() {
+                    dlog!("Persian speech model unloaded; the next Persian recording reloads it");
+                }
+            }
+            Job::LoadPersian { model, announce } => {
+                if models.persian.is_some() && models.persian_model == Some(model) {
+                    continue;
+                }
+                models.unload_persian();
+                let start = Instant::now();
+                match crate::asr::Asr::load_model(model) {
+                    Ok(asr) => {
+                        models.persian = Some(asr);
+                        models.persian_model = Some(model);
+                        dlog!(
+                            "Persian model {} loaded in {} ms",
+                            model.as_str(),
+                            start.elapsed().as_millis()
+                        );
+                        if announce {
+                            crate::notify::show_status(
+                                "Persian speech model loaded. Ready to dictate.",
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        dlog!("error: dictate: could not load the Persian speech model: {message}");
+                        crate::notify::show(
+                            crate::notify::Kind::Error,
+                            "dictate: could not load the Persian speech model",
+                            &message,
+                        );
+                    }
+                }
+            }
+            Job::SwapPersian(model, name) => {
+                models.persian = Some(model);
+                models.persian_model = Some(name);
+                if proxy.send_event(UserEvent::ModeSwapped).is_err() {
+                    break;
                 }
             }
             Job::Reload => {
@@ -4305,10 +4902,21 @@ fn transcribe_worker(
                 match reload_model(&mut models, kind) {
                     Ok(()) => {
                         dlog!(
-                            "model reloaded after idle in {} ms",
+                            "English model loaded on demand in {} ms",
                             start.elapsed().as_millis()
                         );
                         crate::notify::show_status("Speech model loaded. Ready to dictate.");
+                        if kind == ResidentModel::Live && !live_speed_checked {
+                            live_speed_checked = true;
+                            dlog!(
+                                "warning: fallback: true; attempted=Live speed check; reason=the model loaded on first use; skipped the check"
+                            );
+                            crate::notify::show(
+                                crate::notify::Kind::Info,
+                                "dictate: Live speed check skipped",
+                                "The Live model loaded on first use, so Dictate did not check whether this computer is fast enough. If text lags behind your voice, turn on \"Load models when Dictate starts\" in Settings or choose another mode.",
+                            );
+                        }
                     }
                     Err(err) => {
                         let message = format!("{err:#}");
@@ -4333,6 +4941,7 @@ fn transcribe_worker(
             }
             Job::SwapLive(model) => {
                 unloaded = None;
+                live_speed_checked = true;
                 models.live = Some(model);
                 models.asr = None;
                 models.moonshine = None;
@@ -4669,6 +5278,55 @@ mod tests {
         assert_eq!(run.chunks, 0);
         assert_eq!(run.typed_chars, 0);
         assert!(run.mark_failed(), "a new recording reports again");
+    }
+
+    #[test]
+    fn each_language_idles_out_on_its_own_clock() {
+        use crate::config::Language::{English, Persian};
+        let limit = Duration::from_secs(5 * 60);
+        let six = Some(Duration::from_secs(6 * 60));
+        let two = Some(Duration::from_secs(2 * 60));
+        assert_eq!(idle_languages(limit, six, two), vec![English]);
+        assert_eq!(idle_languages(limit, two, six), vec![Persian]);
+        assert_eq!(idle_languages(limit, six, six), vec![English, Persian]);
+        // A model that is not in memory is never freed again.
+        assert_eq!(idle_languages(limit, None, six), vec![Persian]);
+        assert!(idle_languages(limit, two, None).is_empty());
+    }
+
+    #[test]
+    fn the_other_language_cannot_interrupt_a_dictation() {
+        use crate::config::Language::{English, Persian};
+        assert!(accepts_trigger(State::Idle, English, Persian));
+        assert!(accepts_trigger(State::Recording, Persian, Persian));
+        assert!(!accepts_trigger(State::Recording, English, Persian));
+        assert!(!accepts_trigger(State::Transcribing, Persian, English));
+    }
+
+    #[test]
+    fn persian_jobs_never_use_the_english_model() {
+        let mut models = WorkerModels::empty();
+        let Err(err) = ensure_asr(&mut models, crate::config::Language::Persian) else {
+            panic!("a Persian job ran without a Persian model");
+        };
+        assert!(format!("{err:#}").contains("Persian speech model is not loaded"));
+        assert!(
+            models.asr.is_none(),
+            "the English model must not load for Persian"
+        );
+        assert!(!models.unload_persian());
+    }
+
+    #[test]
+    fn resident_model_follows_the_english_mode() {
+        use crate::config::Mode;
+        assert_eq!(ResidentModel::for_mode(Mode::Whole), ResidentModel::Asr);
+        assert_eq!(ResidentModel::for_mode(Mode::Pauses), ResidentModel::Asr);
+        assert_eq!(ResidentModel::for_mode(Mode::Live), ResidentModel::Live);
+        assert_eq!(
+            ResidentModel::for_mode(Mode::Moonshine),
+            ResidentModel::Moonshine
+        );
     }
 
     #[test]

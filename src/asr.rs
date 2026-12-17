@@ -503,7 +503,12 @@ impl Asr {
     /// Load the speech model selected in the settings (`model = "standard"`,
     /// `"fluid"` or `"whisper"`, with `DICTATE_SPEECH_MODEL` winning).
     pub fn load_configured() -> anyhow::Result<Self> {
-        match crate::config::speech_model() {
+        Self::load_model(crate::config::speech_model())
+    }
+
+    /// Load one Whole/Pauses speech model from its downloaded files.
+    pub(crate) fn load_model(model: SpeechModel) -> anyhow::Result<Self> {
+        match model {
             SpeechModel::Standard => Self::load(&crate::model::model_dir_checked()?),
             SpeechModel::Fluid => Self::load_fluid(&crate::model::fluid_model_dir_checked()?),
             SpeechModel::FluidPro => Self::load(&crate::model::fluid_pro_model_dir_checked()?),

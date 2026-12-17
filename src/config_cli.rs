@@ -9,6 +9,10 @@ pub(crate) const KEYS: &[&str] = &[
     "inference-threads",
     "unload-after",
     "shortcut",
+    "persian-mode",
+    "persian-model",
+    "persian-shortcut",
+    "load-at-start",
     "sounds",
     "notifications",
     "gpu",
@@ -36,12 +40,34 @@ pub(crate) fn parse(key: &str, value: &str) -> Result<PageAction, crate::cli::Us
         } else {
             value.to_owned()
         }),
-        "mode" => SelectMode(match config::Mode::parse(value).ok_or_else(bad)? {
-            config::Mode::Whole => config::DictationMode::Whole,
-            config::Mode::Pauses => config::DictationMode::Pauses,
-            config::Mode::Live => config::DictationMode::Live,
-            config::Mode::Moonshine => return Err(bad()),
-        }),
+        "mode" => SelectMode(
+            config::Language::English,
+            match config::Mode::parse(value).ok_or_else(bad)? {
+                config::Mode::Whole => config::DictationMode::Whole,
+                config::Mode::Pauses => config::DictationMode::Pauses,
+                config::Mode::Live => config::DictationMode::Live,
+                config::Mode::Moonshine => return Err(bad()),
+            },
+        ),
+        "persian-mode" => SelectMode(
+            config::Language::Persian,
+            config::DictationMode::parse(value)
+                .filter(|mode| config::Language::Persian.supports(*mode))
+                .ok_or_else(bad)?,
+        ),
+        "persian-model" => SelectSpeechModel(
+            config::ModelChoice::parse(value)
+                .filter(|model| model.language() == config::Language::Persian)
+                .ok_or_else(bad)?,
+        ),
+        "persian-shortcut" => {
+            if !crate::hotkey::is_off(value) {
+                crate::hotkey::resolve_file_hotkey(value, cfg!(target_os = "macos"))
+                    .map_err(crate::cli::UsageError)?;
+            }
+            SelectShortcut(config::Language::Persian, value.to_owned())
+        }
+        "load-at-start" => SetLoadAtStart(boolean()?),
         "model" if value == config::PERSIAN_2B => {
             return Err(crate::cli::UsageError(config::PERSIAN_2B_REMOVED.into()));
         }
@@ -53,7 +79,7 @@ pub(crate) fn parse(key: &str, value: &str) -> Result<PageAction, crate::cli::Us
         "shortcut" => {
             crate::hotkey::resolve_file_hotkey(value, cfg!(target_os = "macos"))
                 .map_err(crate::cli::UsageError)?;
-            SelectShortcut(value.to_owned())
+            SelectShortcut(config::Language::English, value.to_owned())
         }
         "sounds" => SetSounds(boolean()?),
         "notifications" => SetNotifications(boolean()?),
@@ -93,21 +119,44 @@ pub(crate) fn edit(settings: &mut Settings, action: &PageAction) -> anyhow::Resu
     use PageAction::*;
     match action {
         SelectMic(id) => settings.microphone.clone_from(id),
-        SelectMode(mode) => Selection::new(*mode, Selection::from_settings(settings).model)
+        SelectMode(config::Language::Persian, mode) => settings
+            .persian
+            .for_mode(*mode)
             .map_err(anyhow::Error::msg)?
             .apply(settings),
+        SelectMode(config::Language::English, mode) => {
+            let (target, fallback) = Selection::for_mode(*mode, settings.mode_models);
+            if let Some(fallback) = fallback {
+                anyhow::bail!(
+                    "{}; choose a model for {} with \"dictate config set model\"",
+                    fallback.message(),
+                    mode.display_name()
+                );
+            }
+            target.apply(settings);
+        }
         SelectSpeechModel(model) => {
             anyhow::ensure!(
                 model.available(),
                 "This model is unavailable on this platform"
             );
-            Selection::from_settings(settings)
-                .with_model(*model)
-                .apply(settings);
+            let current = match model.language() {
+                config::Language::English => Selection::from_settings(settings),
+                config::Language::Persian => settings.persian.selection(),
+            };
+            current.with_model(*model).apply(settings);
         }
         SelectInferenceThreads(value) => settings.inference_threads = *value,
         SelectUnloadAfter(value) => settings.unload_after = *value,
-        SelectShortcut(value) => settings.hotkey.clone_from(value),
+        SelectShortcut(config::Language::English, value) => settings.hotkey.clone_from(value),
+        SelectShortcut(config::Language::Persian, value) => {
+            anyhow::ensure!(
+                crate::hotkey::is_off(value) || !same_shortcut(value, &settings.hotkey),
+                "The English shortcut already uses {value}; choose another one"
+            );
+            settings.persian.hotkey.clone_from(value);
+        }
+        SetLoadAtStart(value) => settings.load_models_at_start = *value,
         SetSounds(value) => settings.sounds = *value,
         SetNotifications(value) => settings.notifications = *value,
         SetGpu(value) => settings.gpu = *value,
@@ -115,6 +164,34 @@ pub(crate) fn edit(settings: &mut Settings, action: &PageAction) -> anyhow::Resu
         _ => anyhow::bail!("Not a setting change"),
     }
     Ok(())
+}
+
+/// Whether two shortcut values name the same keys (case and spacing aside).
+pub(crate) fn same_shortcut(a: &str, b: &str) -> bool {
+    let normalize = |value: &str| {
+        let mut parts: Vec<String> = value
+            .split('+')
+            .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+                "control" => "ctrl".to_string(),
+                "option" => "alt".to_string(),
+                "command" | "super" | "meta" => "cmd".to_string(),
+                other => other.to_string(),
+            })
+            .collect();
+        parts.sort();
+        parts
+    };
+    let a = if a.trim().is_empty() {
+        crate::hotkey::DEFAULT_HOTKEY
+    } else {
+        a
+    };
+    let b = if b.trim().is_empty() {
+        crate::hotkey::DEFAULT_HOTKEY
+    } else {
+        b
+    };
+    normalize(a) == normalize(b)
 }
 
 pub(crate) fn file_value(settings: &Settings, key: &str) -> anyhow::Result<String> {
@@ -134,6 +211,10 @@ pub(crate) fn file_value(settings: &Settings, key: &str) -> anyhow::Result<Strin
         "inference-threads" => settings.inference_threads.as_str().to_owned(),
         "unload-after" => settings.unload_after.as_str().to_owned(),
         "shortcut" => settings.hotkey.clone(),
+        "persian-mode" => settings.persian.mode.as_str().to_owned(),
+        "persian-model" => settings.persian.selection().model.as_str().to_owned(),
+        "persian-shortcut" => settings.persian.hotkey.clone(),
+        "load-at-start" => settings.load_models_at_start.to_string(),
         "sounds" => settings.sounds.to_string(),
         "notifications" => settings.notifications.to_string(),
         "gpu" => settings.gpu.to_string(),
@@ -249,8 +330,17 @@ pub(crate) fn print_values() {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    println!("persian-mode: whole, pauses");
     println!(
-        "shortcut: a platform shortcut such as Ctrl+Shift+Space; microphone: id from dictate mics, default or empty; sounds/notifications/gpu: on/off/true/false; autostart: on/off"
+        "persian-model: {}",
+        config::Language::Persian
+            .models_for(config::DictationMode::Whole)
+            .map(|model| model.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "shortcut: a platform shortcut such as Ctrl+Shift+Space; persian-shortcut: a shortcut or off; microphone: id from dictate mics, default or empty; sounds/notifications/gpu/load-at-start: on/off/true/false; autostart: on/off"
     );
 }
 
@@ -435,11 +525,17 @@ mod tests {
         }
         edit(&mut settings, &PageAction::SetNotifications(false)).unwrap();
         assert!(!settings.notifications);
-        assert!(edit(&mut settings, &parse("mode", "live").unwrap()).is_err());
-        edit(&mut settings, &parse("model", "nemotron").unwrap()).unwrap();
+        edit(&mut settings, &parse("model", "fluid").unwrap()).unwrap();
+        // Choosing a mode brings back the model last used in it.
+        edit(&mut settings, &parse("mode", "live").unwrap()).unwrap();
         assert_eq!(
-            Selection::from_settings(&settings).mode,
-            config::DictationMode::Live
+            Selection::from_settings(&settings),
+            Selection::new(config::DictationMode::Live, config::ModelChoice::Nemotron).unwrap()
+        );
+        edit(&mut settings, &parse("mode", "whole").unwrap()).unwrap();
+        assert_eq!(
+            Selection::from_settings(&settings).model,
+            config::ModelChoice::Fluid
         );
     }
 }

@@ -9,7 +9,9 @@ use anyhow::Context;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::{DictationMode, InferenceThreads, Mode, ModelChoice, Selection, UnloadAfter};
+use crate::config::{
+    DictationMode, InferenceThreads, Language, Mode, ModelChoice, Selection, UnloadAfter,
+};
 use crate::daemon::State;
 
 /// Icon edge length in pixels.
@@ -159,7 +161,8 @@ pub(crate) enum SettingsChange {
     Selection(Selection),
     InferenceThreads(crate::config::InferenceThreads),
     UnloadAfter(UnloadAfter),
-    Shortcut(String),
+    Shortcut(Language, String),
+    LoadAtStart(bool),
     Microphone { id: String, name: String },
 }
 
@@ -179,19 +182,25 @@ impl SettingsChange {
                 format!("Speech model: {}", model.display_name())
             }
             SettingsChange::Selection(selection) => format!(
-                "Speech model: {} · Mode: {}",
+                "{}: {} · Mode: {}",
+                selection.language().display_name(),
                 selection.model.display_name(),
                 selection.mode.display_name()
             ),
             SettingsChange::InferenceThreads(threads) => {
                 format!("Inference threads: {}", threads.display_name())
             }
+            SettingsChange::LoadAtStart(on) => format!(
+                "Load models when Dictate starts: {} (applies at the next start)",
+                on_off(*on)
+            ),
             SettingsChange::UnloadAfter(choice) => {
                 format!("Free model memory: {}", choice.display_name())
             }
-            SettingsChange::Shortcut(display) => format!(
-                "Shortcut: {}",
-                crate::hotkey::shortcut_label(display, cfg!(target_os = "macos"))
+            SettingsChange::Shortcut(language, display) => format!(
+                "{} shortcut: {}",
+                language.display_name(),
+                shortcut_menu_text(display)
             ),
             SettingsChange::Microphone { name, .. } => format!("Microphone: {name}"),
         }
@@ -218,7 +227,13 @@ impl SettingsChange {
             SettingsChange::UnloadAfter(choice) => {
                 format!("settings: unload_after = {}", choice.as_str())
             }
-            SettingsChange::Shortcut(display) => format!("settings: hotkey = {display}"),
+            SettingsChange::Shortcut(Language::English, display) => {
+                format!("settings: hotkey = {display}")
+            }
+            SettingsChange::Shortcut(Language::Persian, display) => {
+                format!("settings: persian_hotkey = {display}")
+            }
+            SettingsChange::LoadAtStart(on) => format!("settings: load_models_at_start = {on}"),
             SettingsChange::Microphone { id, .. } => {
                 if id.is_empty() {
                     "settings: microphone = (system default)".to_string()
@@ -242,74 +257,95 @@ pub(crate) enum TrayAction {
     Cancel,
     Settings,
     Quit,
-    SelectMode(DictationMode),
-    SelectSpeechModel(ModelChoice),
+    /// A mode together with one of its compatible models.
+    Select(Selection),
     SelectInferenceThreads(InferenceThreads),
     SelectUnloadAfter(UnloadAfter),
 }
 
-/// Everything selectable from the tray's mode, speech-model and inference
-/// thread submenus, with stable menu ids.
-pub(crate) const MODE_MENU: [(DictationMode, &str, &str); 3] = [
-    (
-        DictationMode::Whole,
-        "dictate-mode-whole",
-        "Whole recording",
-    ),
-    (
-        DictationMode::Pauses,
-        "dictate-mode-pauses",
-        "Type at pauses",
-    ),
-    (DictationMode::Live, "dictate-mode-live", "Live"),
-];
-pub(crate) const MODEL_MENU: [(ModelChoice, &str, &str); 9] = [
-    (
-        ModelChoice::Parakeet,
-        "dictate-model-standard",
-        ModelChoice::Parakeet.display_name(),
-    ),
-    (
-        ModelChoice::Fluid,
-        "dictate-model-fluid",
-        ModelChoice::Fluid.display_name(),
-    ),
-    (
-        ModelChoice::Whisper,
-        "dictate-model-whisper",
-        ModelChoice::Whisper.display_name(),
-    ),
-    (
-        ModelChoice::Nemotron,
-        "dictate-model-nemotron",
-        ModelChoice::Nemotron.display_name(),
-    ),
-    (
-        ModelChoice::Moonshine,
-        "dictate-model-moonshine",
-        ModelChoice::Moonshine.display_name(),
-    ),
-    (
-        ModelChoice::FluidPro,
-        "dictate-model-fluid-pro",
-        ModelChoice::FluidPro.display_name(),
-    ),
-    (
-        ModelChoice::BuzzEnglish,
-        "dictate-model-buzz-english",
-        ModelChoice::BuzzEnglish.display_name(),
-    ),
-    (
-        ModelChoice::PersianNano,
-        "dictate-model-persian-nano",
-        ModelChoice::PersianNano.display_name(),
-    ),
-    (
-        ModelChoice::BuzzPersian,
-        "dictate-model-buzz-persian",
-        ModelChoice::BuzzPersian.display_name(),
-    ),
-];
+/// Stable menu id of one mode + model choice.
+pub(crate) fn selection_menu_id(selection: Selection) -> String {
+    format!(
+        "dictate-select-{}-{}",
+        selection.mode.as_str(),
+        selection.model.as_str()
+    )
+}
+
+/// A shortcut as menus show it: its OS label, or "shortcut off".
+pub(crate) fn shortcut_menu_text(display: &str) -> String {
+    if crate::hotkey::is_off(display) {
+        "shortcut off".to_string()
+    } else {
+        crate::hotkey::shortcut_label(display, cfg!(target_os = "macos"))
+    }
+}
+
+/// Label of a language's submenu, naming its shortcut.
+pub(crate) fn language_menu_label(language: Language, shortcut: &str) -> String {
+    format!(
+        "{} ({})",
+        language.display_name(),
+        shortcut_menu_text(shortcut)
+    )
+}
+
+/// Label of a mode heading inside a language's submenu: the language's
+/// current mode is marked.
+pub(crate) fn mode_heading_label(mode: DictationMode, active: DictationMode) -> String {
+    if mode == active {
+        format!("✓ {}", mode.display_name())
+    } else {
+        mode.display_name().to_string()
+    }
+}
+
+/// Label of one model under a mode heading, with its download size.
+pub(crate) fn model_menu_label(model: ModelChoice) -> String {
+    format!("    {} (~{})", model.display_name(), model.download_size())
+}
+
+/// One row of a language's submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MenuEntry {
+    Separator,
+    /// A disabled mode heading.
+    Heading(DictationMode),
+    /// A mode + model choice.
+    Choice(Selection, String),
+}
+
+/// A language's submenu rows, in menu order: each mode the language
+/// supports, as a heading followed by its models.
+pub(crate) fn language_menu_entries(language: Language) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    for mode in DictationMode::ALL {
+        if !language.supports(mode) {
+            continue;
+        }
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(MenuEntry::Heading(mode));
+        for model in language.models_for(mode) {
+            let selection = Selection::new(mode, model).expect("models_for filters by mode");
+            entries.push(MenuEntry::Choice(selection, model_menu_label(model)));
+        }
+    }
+    entries
+}
+
+/// Each language's current mode + model and shortcut, as the tray shows
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayChoices {
+    /// Indexed by `Language as usize`.
+    pub selections: [Selection; 2],
+    /// Indexed by `Language as usize`.
+    pub shortcuts: [String; 2],
+}
+
+/// The inference thread submenu choices, with stable menu ids.
 pub(crate) const THREADS_MENU: [(InferenceThreads, &str, &str); 3] = [
     (
         InferenceThreads::Auto,
@@ -344,8 +380,9 @@ pub(crate) struct Tray {
     cancel: MenuItem,
     settings: MenuItem,
     quit: MenuItem,
-    mode_items: Vec<(DictationMode, CheckMenuItem)>,
-    model_items: Vec<(ModelChoice, CheckMenuItem)>,
+    language_menus: Vec<(Language, Submenu)>,
+    mode_headings: Vec<(Language, DictationMode, MenuItem)>,
+    selection_items: Vec<(Selection, CheckMenuItem)>,
     thread_items: Vec<(InferenceThreads, CheckMenuItem)>,
     unload_items: Vec<(UnloadAfter, CheckMenuItem)>,
 }
@@ -354,7 +391,7 @@ pub(crate) struct Tray {
 /// event loop. Must run on the main thread after the loop started.
 pub(crate) fn build_tray(
     state: State,
-    selected: Selection,
+    choices: &TrayChoices,
     threads: InferenceThreads,
     unload_after: UnloadAfter,
     mic: Option<&str>,
@@ -376,47 +413,44 @@ pub(crate) fn build_tray(
     );
     let settings = MenuItem::with_id("dictate-settings", "Settings…", true, None);
     let quit = MenuItem::with_id("dictate-quit", "Quit dictate", true, None);
-    let mode_menu = Submenu::new("Dictation mode", true);
-    let mut mode_items = Vec::new();
-    for (value, id, label) in MODE_MENU {
-        let item = CheckMenuItem::with_id(
-            id,
-            label,
-            selected.model.supports(value),
-            selected.mode == value,
-            None,
+    let mut language_menus = Vec::new();
+    let mut mode_headings = Vec::new();
+    let mut selection_items = Vec::new();
+    for language in Language::ALL {
+        let selected = choices.selections[language as usize];
+        let language_menu = Submenu::new(
+            language_menu_label(language, &choices.shortcuts[language as usize]),
+            true,
         );
-        mode_menu
-            .append(&item)
-            .context("Could not build the tray menu")?;
-        mode_items.push((value, item));
-    }
-    let model_menu = Submenu::new("Speech model", true);
-    let mut model_items = Vec::new();
-    model_menu
-        .append(&MenuItem::new("Approximate download sizes", false, None))
-        .context("Could not build the tray menu")?;
-    let mut group = None;
-    for (value, id, label) in MODEL_MENU {
-        let next_group = value.menu_group();
-        if group != Some(next_group) {
-            if group.is_some() {
-                model_menu
+        for entry in language_menu_entries(language) {
+            match entry {
+                MenuEntry::Separator => language_menu
                     .append(&PredefinedMenuItem::separator())
-                    .context("Could not build the tray menu")?;
+                    .context("Could not build the tray menu")?,
+                MenuEntry::Heading(mode) => {
+                    let heading =
+                        MenuItem::new(mode_heading_label(mode, selected.mode), false, None);
+                    language_menu
+                        .append(&heading)
+                        .context("Could not build the tray menu")?;
+                    mode_headings.push((language, mode, heading));
+                }
+                MenuEntry::Choice(value, label) => {
+                    let item = CheckMenuItem::with_id(
+                        selection_menu_id(value),
+                        label,
+                        value.model.available(),
+                        selected == value,
+                        None,
+                    );
+                    language_menu
+                        .append(&item)
+                        .context("Could not build the tray menu")?;
+                    selection_items.push((value, item));
+                }
             }
-            model_menu
-                .append(&MenuItem::new(next_group, false, None))
-                .context("Could not build the tray menu")?;
-            group = Some(next_group);
         }
-        let label = format!("{label} (~{})", value.download_size());
-        let item =
-            CheckMenuItem::with_id(id, label, value.available(), selected.model == value, None);
-        model_menu
-            .append(&item)
-            .context("Could not build the tray menu")?;
-        model_items.push((value, item));
+        language_menus.push((language, language_menu));
     }
     let threads_menu = Submenu::new("Inference threads", true);
     let mut thread_items = Vec::new();
@@ -450,9 +484,11 @@ pub(crate) fn build_tray(
         .context("Could not build the tray menu")?;
     menu.append(&PredefinedMenuItem::separator())
         .context("Could not build the tray menu")?;
-    menu.append(&mode_menu)
-        .context("Could not build the tray menu")?;
-    menu.append(&model_menu)
+    for (_, language_menu) in &language_menus {
+        menu.append(language_menu)
+            .context("Could not build the tray menu")?;
+    }
+    menu.append(&PredefinedMenuItem::separator())
         .context("Could not build the tray menu")?;
     menu.append(&threads_menu)
         .context("Could not build the tray menu")?;
@@ -476,7 +512,11 @@ pub(crate) fn build_tray(
     let builder = builder.with_title(TRAY_ID);
     let icon = builder
         .with_menu(Box::new(menu))
-        .with_tooltip(tooltip_text(state, selected.runtime_mode(), mic))
+        .with_tooltip(tooltip_text(
+            state,
+            choices.selections[Language::English as usize].runtime_mode(),
+            mic,
+        ))
         .with_icon(icon)
         .build()
         .map_err(|err| anyhow::anyhow!("Could not create tray icon: {err}"))?;
@@ -495,8 +535,9 @@ pub(crate) fn build_tray(
         cancel,
         settings,
         quit,
-        mode_items,
-        model_items,
+        language_menus,
+        mode_headings,
+        selection_items,
         thread_items,
         unload_items,
     })
@@ -510,7 +551,7 @@ impl Tray {
     pub(crate) fn sync_state(
         &self,
         state: State,
-        selected: Selection,
+        choices: &TrayChoices,
         threads: InferenceThreads,
         memory: MemoryStatus,
         busy: Busy,
@@ -532,7 +573,11 @@ impl Tray {
         } else if loading {
             LOADING_TEXT.to_string()
         } else {
-            tooltip_text(state, selected.runtime_mode(), mic)
+            tooltip_text(
+                state,
+                choices.selections[Language::English as usize].runtime_mode(),
+                mic,
+            )
         };
         self.icon
             .set_tooltip(Some(tooltip))
@@ -563,13 +608,19 @@ impl Tray {
         self.toggle
             .set_enabled(state != State::Transcribing && !loading);
         self.cancel.set_enabled(state == State::Recording);
-        for (value, item) in &self.mode_items {
-            item.set_checked(*value == selected.mode);
-            item.set_enabled(can_switch && selected.model.supports(*value));
+        for (language, menu) in &self.language_menus {
+            menu.set_text(language_menu_label(
+                *language,
+                &choices.shortcuts[*language as usize],
+            ));
         }
-        for (value, item) in &self.model_items {
-            item.set_checked(*value == selected.model);
-            item.set_enabled(can_switch && value.available());
+        for (language, mode, heading) in &self.mode_headings {
+            let selected = choices.selections[*language as usize];
+            heading.set_text(mode_heading_label(*mode, selected.mode));
+        }
+        for (value, item) in &self.selection_items {
+            item.set_checked(*value == choices.selections[value.language() as usize]);
+            item.set_enabled(can_switch && value.model.available());
         }
         for (value, item) in &self.thread_items {
             item.set_checked(*value == threads);
@@ -595,14 +646,9 @@ impl Tray {
         if *id == *self.quit.id() {
             return Some(TrayAction::Quit);
         }
-        for (mode, item) in &self.mode_items {
+        for (selection, item) in &self.selection_items {
             if *id == *item.id() {
-                return Some(TrayAction::SelectMode(*mode));
-            }
-        }
-        for (model, item) in &self.model_items {
-            if *id == *item.id() {
-                return Some(TrayAction::SelectSpeechModel(*model));
+                return Some(TrayAction::Select(*selection));
             }
         }
         for (threads, item) in &self.thread_items {
@@ -700,6 +746,85 @@ mod tests {
     }
 
     #[test]
+    fn language_submenus_list_their_own_models_by_mode_with_unique_ids() {
+        let mut ids = std::collections::HashSet::new();
+        for language in Language::ALL {
+            let entries = language_menu_entries(language);
+            assert!(matches!(
+                entries[0],
+                MenuEntry::Heading(DictationMode::Whole)
+            ));
+            let mut mode = None;
+            for entry in &entries {
+                match entry {
+                    MenuEntry::Heading(heading) => mode = Some(*heading),
+                    MenuEntry::Choice(selection, _) => {
+                        assert_eq!(Some(selection.mode), mode);
+                        assert_eq!(selection.language(), language);
+                        assert!(ids.insert(selection_menu_id(*selection)));
+                    }
+                    MenuEntry::Separator => {}
+                }
+            }
+            let listed = entries
+                .iter()
+                .filter(|entry| matches!(entry, MenuEntry::Choice(..)))
+                .count();
+            let compatible: usize = DictationMode::ALL
+                .iter()
+                .map(|mode| language.models_for(*mode).count())
+                .sum();
+            assert_eq!(listed, compatible, "{language:?} misses a model");
+        }
+        // A model that works in two modes appears under each of them.
+        assert!(ids.contains("dictate-select-whole-fluid"));
+        assert!(ids.contains("dictate-select-pauses-fluid"));
+        assert!(!ids.contains("dictate-select-live-fluid"));
+        // Persian has no Live heading.
+        assert_eq!(
+            language_menu_entries(Language::Persian),
+            vec![
+                MenuEntry::Heading(DictationMode::Whole),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Whole, ModelChoice::PersianNano).unwrap(),
+                    "    Persian Nano (Cohere Transcribe) (~660 MB)".to_string()
+                ),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Whole, ModelChoice::BuzzPersian).unwrap(),
+                    "    BuzzASR Persian (~1.65 GB)".to_string()
+                ),
+                MenuEntry::Separator,
+                MenuEntry::Heading(DictationMode::Pauses),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Pauses, ModelChoice::PersianNano).unwrap(),
+                    "    Persian Nano (Cohere Transcribe) (~660 MB)".to_string()
+                ),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Pauses, ModelChoice::BuzzPersian).unwrap(),
+                    "    BuzzASR Persian (~1.65 GB)".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_labels_name_the_shortcut_and_mark_the_mode() {
+        assert_eq!(
+            mode_heading_label(DictationMode::Live, DictationMode::Live),
+            "✓ Live"
+        );
+        assert_eq!(
+            mode_heading_label(DictationMode::Whole, DictationMode::Live),
+            "Whole recording"
+        );
+        assert_eq!(
+            language_menu_label(Language::Persian, "off"),
+            "Persian (shortcut off)"
+        );
+        assert_eq!(language_menu_label(Language::English, "F8"), "English (F8)");
+    }
+
+    #[test]
     fn tray_id_stays_stable() {
         assert_eq!(TRAY_ID, "dictate");
     }
@@ -791,9 +916,9 @@ mod tests {
     fn settings_change_confirmation_texts() {
         // The confirmation shows the per-OS label; the log keeps the raw value.
         #[cfg(target_os = "macos")]
-        let shortcut_body = "Shortcut: Control+Option+D";
+        let shortcut_body = "English shortcut: Control+Option+D";
         #[cfg(not(target_os = "macos"))]
-        let shortcut_body = "Shortcut: Ctrl+Alt+D";
+        let shortcut_body = "English shortcut: Ctrl+Alt+D";
         let cases = [
             (
                 SettingsChange::Sounds(true),
@@ -841,9 +966,19 @@ mod tests {
                 "settings: model = fluid",
             ),
             (
-                SettingsChange::Shortcut("Ctrl+Alt+D".to_string()),
+                SettingsChange::Shortcut(Language::English, "Ctrl+Alt+D".to_string()),
                 shortcut_body,
                 "settings: hotkey = Ctrl+Alt+D",
+            ),
+            (
+                SettingsChange::Shortcut(Language::Persian, "off".to_string()),
+                "Persian shortcut: shortcut off",
+                "settings: persian_hotkey = off",
+            ),
+            (
+                SettingsChange::LoadAtStart(false),
+                "Load models when Dictate starts: off (applies at the next start)",
+                "settings: load_models_at_start = false",
             ),
             (
                 SettingsChange::Microphone {

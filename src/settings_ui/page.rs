@@ -9,7 +9,7 @@ use std::str::FromStr;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    DictationMode as Mode, InferenceThreads, ModelChoice as SpeechModel, Settings,
+    DictationMode as Mode, InferenceThreads, Language, ModelChoice as SpeechModel, Settings,
 };
 use crate::daemon::{LiveSpeedCheck, SwitchTarget};
 use crate::mic::Mic;
@@ -108,15 +108,16 @@ pub(crate) enum PageAction {
     SelectMic(String),
     RefreshMics,
     RefreshBinds,
-    SelectMode(Mode),
+    SelectMode(crate::config::Language, Mode),
     SelectSpeechModel(SpeechModel),
     SelectInferenceThreads(InferenceThreads),
     SelectUnloadAfter(crate::config::UnloadAfter),
-    SelectShortcut(String),
+    SelectShortcut(crate::config::Language, String),
     ConfigureShortcut,
     SetSounds(bool),
     SetNotifications(bool),
     SetGpu(bool),
+    SetLoadAtStart(bool),
     SetAutostart(bool),
     OpenLog,
     OpenReleases,
@@ -504,12 +505,21 @@ pub(crate) fn show_page(
         .show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 microphone_section(ui, view, &mut actions);
+                if capture.recording {
+                    // Read the frame input before any widget runs, so
+                    // captured keys never reach the rest of the page.
+                    poll_shortcut_capture(ui, &mut actions, capture, cfg!(target_os = "macos"));
+                }
+                for language in Language::ALL {
+                    section_gap(ui);
+                    language_section(ui, view, &mut actions, capture, language);
+                }
+                if view.wayland {
+                    section_gap(ui);
+                    wayland_shortcut_section(ui, view, &mut actions);
+                }
                 section_gap(ui);
-                speech_model_section(ui, view, &mut actions);
-                section_gap(ui);
-                mode_section(ui, view, &mut actions);
-                section_gap(ui);
-                shortcut_section(ui, view, &mut actions, capture);
+                models_section(ui, view, &mut actions);
                 section_gap(ui);
                 general_section(ui, view, &mut actions);
                 section_gap(ui);
@@ -581,52 +591,81 @@ fn microphone_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Page
     ui.label(recording_from_line(view.active_mic));
 }
 
-fn mode_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<PageAction>) {
-    heading(ui, "Dictation mode");
-    let selected = crate::config::effective_selection(view.settings);
+/// One language's shortcut, mode and model.
+fn language_section(
+    ui: &mut egui::Ui,
+    view: &PageView,
+    actions: &mut Vec<PageAction>,
+    capture: &mut crate::settings_ui::ShortcutCapture,
+    language: Language,
+) {
+    heading(ui, language.display_name());
+    shortcut_row(ui, view, actions, capture, language);
+    ui.add_space(SECTION_GAP);
+    mode_section(ui, view, actions, language);
+    ui.add_space(SECTION_GAP);
+    speech_model_section(ui, view, actions, language);
+}
+
+/// The current mode and model of `language`'s profile.
+fn page_selection(view: &PageView, language: Language) -> crate::config::Selection {
+    match language {
+        Language::English => crate::config::effective_selection(view.settings),
+        Language::Persian => view.settings.persian.selection(),
+    }
+}
+
+fn mode_section(
+    ui: &mut egui::Ui,
+    view: &PageView,
+    actions: &mut Vec<PageAction>,
+    language: Language,
+) {
+    ui.strong("Dictation mode");
+    let selected = page_selection(view, language);
     let busy = view.shortcut_busy || view.switch_target.is_some();
     for (mode, label, explanation) in MODE_OPTIONS {
-        let supported = selected.model.supports(mode);
+        if !language.supports(mode) {
+            continue;
+        }
         if ui
-            .add_enabled(
-                !busy && supported,
-                egui::RadioButton::new(selected.mode == mode, label),
-            )
-            .on_disabled_hover_text("Choose a compatible speech model first.")
+            .add_enabled(!busy, egui::RadioButton::new(selected.mode == mode, label))
+            .on_disabled_hover_text("Finish dictating or loading first.")
             .clicked()
         {
-            actions.push(PageAction::SelectMode(mode));
+            actions.push(PageAction::SelectMode(language, mode));
         }
-        explain(ui, explanation);
+        if language == Language::English {
+            explain(ui, explanation);
+        }
+    }
+    if language == Language::Persian {
+        explain(ui, "Persian has no Live model yet.");
     }
     explain(
         ui,
-        "Unavailable modes are disabled for the selected speech model.",
+        "Each mode remembers the speech model you last used in it.",
     );
 }
 
-fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<PageAction>) {
-    heading(ui, "Speech model");
-    explain(
-        ui,
-        "Guidance is based on our CPU benchmark; results vary with your computer and voice.",
-    );
-    explain(
-        ui,
-        "Sizes in parentheses are approximate downloads, not RAM usage.",
-    );
-    let selected = crate::config::effective_selection(view.settings);
+/// Heading of the speech model section, naming the mode its models are for.
+pub(crate) fn speech_model_heading(mode: Mode) -> String {
+    format!("Speech model for {}", mode.display_name())
+}
+
+fn speech_model_section(
+    ui: &mut egui::Ui,
+    view: &PageView,
+    actions: &mut Vec<PageAction>,
+    language: Language,
+) {
+    let selected = page_selection(view, language);
+    ui.strong(speech_model_heading(selected.mode));
     let busy = view.shortcut_busy || view.switch_target.is_some();
-    let mut group = None;
-    for (model, label, explanation) in SPEECH_MODEL_OPTIONS {
-        let next_group = model.menu_group();
-        if group != Some(next_group) {
-            if group.is_some() {
-                ui.separator();
-            }
-            ui.strong(next_group);
-            group = Some(next_group);
-        }
+    for (model, label, explanation) in SPEECH_MODEL_OPTIONS
+        .into_iter()
+        .filter(|(model, _, _)| model.language() == language && model.supports(selected.mode))
+    {
         let label = format!("{label} (~{})", model.download_size());
         if ui
             .add_enabled(
@@ -642,11 +681,9 @@ fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Pa
         }
         explain(ui, explanation);
     }
-    explain(
-        ui,
-        "Choosing a model automatically selects a compatible mode when needed.",
-    );
-    if let Some(target) = view.switch_target {
+    if let Some(target) = view.switch_target
+        && target.language() == language
+    {
         if view.downloading {
             ui.label(download_line(target, view.download_percent));
             ui.add(
@@ -657,13 +694,50 @@ fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Pa
             ui.label(speech_model_loading_line(target.model));
         }
     }
-    if view.checking_speed {
-        ui.label("Checking Nemotron speed…");
+    if language == Language::English {
+        if view.checking_speed {
+            ui.label("Checking Nemotron speed…");
+        }
+        if let Some(check) = view.last_speed_check {
+            ui.label(speed_check_line(check));
+        }
     }
-    if let Some(check) = view.last_speed_check {
-        ui.label(speed_check_line(check));
+}
+
+/// Settings shared by both languages' models: loading at start, idle
+/// unload and inference threads.
+fn models_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<PageAction>) {
+    heading(ui, "Speech models");
+    explain(
+        ui,
+        "Guidance is based on our CPU benchmark; results vary with your computer and voice. Sizes in parentheses are approximate downloads, not RAM usage.",
+    );
+    let busy = view.shortcut_busy || view.switch_target.is_some();
+    let mut load_at_start = view.settings.load_models_at_start;
+    if ui
+        .checkbox(&mut load_at_start, "Load models when Dictate starts")
+        .changed()
+    {
+        actions.push(PageAction::SetLoadAtStart(load_at_start));
     }
-    heading(ui, "Inference threads");
+    explain(
+        ui,
+        "On: the English and Persian models are ready when Dictate starts, so the first dictation needs no wait. Off: each loads on its first use (a few seconds; your speech is recorded meanwhile). Applies at the next start.",
+    );
+    ui.strong("Free model memory");
+    for choice in crate::config::UnloadAfter::ALL {
+        if ui
+            .radio(view.settings.unload_after == choice, choice.display_name())
+            .clicked()
+        {
+            actions.push(PageAction::SelectUnloadAfter(choice));
+        }
+    }
+    explain(
+        ui,
+        "Frees each language's model separately (about 700 MB for Parakeet) after it has been unused this long, so the language you are not using does not hold memory. The next dictation in that language reloads it in a few seconds; your speech is recorded meanwhile and typed once it has loaded.",
+    );
+    ui.strong("Inference threads");
     for (threads, label) in INFERENCE_THREAD_OPTIONS {
         if ui
             .add_enabled(
@@ -679,53 +753,50 @@ fn speech_model_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<Pa
         ui,
         "Applies to Whisper and Moonshine. Auto: up to 2 threads for Whisper, single-thread for Moonshine. 1: one thread. 2: Whisper uses exactly 2; Moonshine uses its default threading, not exactly 2. Restart the daemon after changing this.",
     );
-    heading(ui, "Free model memory");
-    for choice in crate::config::UnloadAfter::ALL {
-        if ui
-            .radio(view.settings.unload_after == choice, choice.display_name())
-            .clicked()
-        {
-            actions.push(PageAction::SelectUnloadAfter(choice));
-        }
-    }
-    explain(
-        ui,
-        "Frees the speech model's memory (about 700 MB for Parakeet) after this much idle time. The next dictation reloads it in a few seconds; your speech is recorded meanwhile and typed once it has loaded.",
-    );
 }
 
-fn shortcut_section(
+/// `language`'s shortcut: presets (plus Off for Persian) and a Record button.
+fn shortcut_row(
     ui: &mut egui::Ui,
     view: &PageView,
     actions: &mut Vec<PageAction>,
     capture: &mut crate::settings_ui::ShortcutCapture,
+    language: Language,
 ) {
-    heading(ui, "Shortcut");
+    ui.strong("Shortcut");
     let mac = cfg!(target_os = "macos");
-    if capture.recording {
-        // Read the frame input before any widget runs, so captured keys never
-        // reach the rest of the page.
-        poll_shortcut_capture(ui, actions, capture, mac);
-    }
     let presets = crate::hotkey::shortcut_presets(mac);
-    let current = view.settings.hotkey.as_str();
+    let current = match language {
+        Language::English => view.settings.hotkey.as_str(),
+        Language::Persian => view.settings.persian.hotkey.as_str(),
+    };
     if view.wayland && !view.hyprland {
         explain(
             ui,
             "Preferred shortcut. Your desktop confirms the actual binding in its shortcut dialog.",
         );
     }
+    let capturing = capture.recording && capture.language == language;
     ui.add_enabled_ui(!view.shortcut_busy, |ui| {
         ui.horizontal(|ui| {
-            egui::ComboBox::from_label("")
-                .selected_text(crate::hotkey::shortcut_label(current, mac))
+            egui::ComboBox::from_id_salt(("shortcut", language.as_str()))
+                .selected_text(crate::tray::shortcut_menu_text(current))
                 .show_ui(ui, |ui| {
+                    let off = crate::hotkey::SHORTCUT_OFF;
+                    if language == Language::Persian
+                        && ui
+                            .selectable_label(crate::hotkey::is_off(current), "Off")
+                            .clicked()
+                    {
+                        actions.push(PageAction::SelectShortcut(language, off.to_string()));
+                    }
                     if !presets.contains(&current)
+                        && !crate::hotkey::is_off(current)
                         && ui
                             .selectable_label(true, crate::hotkey::shortcut_label(current, mac))
                             .clicked()
                     {
-                        actions.push(PageAction::SelectShortcut(current.to_string()));
+                        actions.push(PageAction::SelectShortcut(language, current.to_string()));
                     }
                     for preset in presets {
                         if ui
@@ -735,33 +806,42 @@ fn shortcut_section(
                             )
                             .clicked()
                         {
-                            actions.push(PageAction::SelectShortcut(preset.to_string()));
+                            actions.push(PageAction::SelectShortcut(language, preset.to_string()));
                         }
                     }
                 });
-            let label = if capture.recording {
+            let label = if capturing {
                 "Cancel"
             } else {
                 "Record shortcut…"
             };
             if ui.button(label).clicked() {
-                capture.recording = !capture.recording;
+                capture.recording = !capturing;
+                capture.language = language;
                 capture.error = None;
                 capture.held = None;
             }
         });
     });
-    if capture.recording {
+    if capturing {
         ui.label("Press the new shortcut now (Esc to cancel).");
         if mac {
             ui.label("Tip: you can also press just modifier keys, like Command+Option.");
         }
     }
-    explain(ui, "Tap to toggle dictation, hold to talk.");
-    if view.wayland {
-        wayland_shortcut_section(ui, view, actions);
+    explain(
+        ui,
+        match language {
+            Language::English => "Tap to toggle English dictation, hold to talk.",
+            Language::Persian => "Tap to toggle Persian dictation, hold to talk.",
+        },
+    );
+    if capture.language == language {
+        inline_error(ui, capture.error.as_deref());
     }
-    inline_error(ui, capture.error.as_deref().or(view.shortcut_error));
+    if language == Language::Persian {
+        inline_error(ui, view.shortcut_error);
+    }
 }
 
 /// Handle one frame of shortcut recording: Esc cancels, the first real key
@@ -815,7 +895,7 @@ fn poll_shortcut_capture(
                 capture.recording = false;
                 capture.error = None;
                 capture.held = None;
-                actions.push(PageAction::SelectShortcut(value));
+                actions.push(PageAction::SelectShortcut(capture.language, value));
                 break;
             }
             Err(message) => {
@@ -853,7 +933,7 @@ fn poll_shortcut_capture(
                     Ok(value) => {
                         capture.recording = false;
                         capture.error = None;
-                        actions.push(PageAction::SelectShortcut(value));
+                        actions.push(PageAction::SelectShortcut(capture.language, value));
                     }
                     Err(message) => {
                         capture.error = Some(message);
@@ -1120,16 +1200,28 @@ fn modifier_only_value(held: crate::hotkey::ModifierSet, mac: bool) -> Result<St
     }
 }
 
-/// Show the portal's actual status separately from the preferred key. On
-/// Hyprland, presets also install the compositor binding for that action.
+/// Show the portal's actual status separately from the preferred keys. On
+/// Hyprland, presets also install the compositor binding for each action.
 fn wayland_shortcut_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<PageAction>) {
+    heading(ui, "Desktop shortcuts");
     if let Some(status) = view.shortcut_status {
         ui.label(status);
     }
     ui.add_enabled_ui(!view.shortcut_busy, |ui| {
         if view.hyprland {
-            if ui.button("Enable shortcut / apply again").clicked() {
-                actions.push(PageAction::SelectShortcut(view.settings.hotkey.clone()));
+            if ui.button("Enable English shortcut / apply again").clicked() {
+                actions.push(PageAction::SelectShortcut(
+                    Language::English,
+                    view.settings.hotkey.clone(),
+                ));
+            }
+            if view.settings.persian.enabled()
+                && ui.button("Enable Persian shortcut / apply again").clicked()
+            {
+                actions.push(PageAction::SelectShortcut(
+                    Language::Persian,
+                    view.settings.persian.hotkey.clone(),
+                ));
             }
             explain(ui, "Selecting a preset applies it immediately. Dictate checks for conflicts and backs up your Hyprland config before saving its own shortcut block.");
         } else if ui.button("Desktop shortcut settings…").clicked() {
@@ -1335,11 +1427,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn speech_model_menu_groups_render_sizes_and_preserve_selection() {
-        let settings = Settings::default();
-        let view = PageView {
-            settings: &settings,
+    /// A page view of `settings` with everything else idle.
+    fn idle_view<'a>(
+        settings: &'a Settings,
+        dictionary: &'a crate::dictionary::Status,
+    ) -> PageView<'a> {
+        PageView {
+            settings,
             mics: &[],
             active_mic: None,
             switch_target: None,
@@ -1355,73 +1449,106 @@ mod tests {
             shortcut_error: None,
             shortcut_status: None,
             shortcut_busy: false,
-            dictionary: &Default::default(),
+            dictionary,
             version: "test",
-        };
+        }
+    }
+
+    /// The model labels the tray lists under `language`'s `mode` heading.
+    fn tray_models(language: Language, mode: Mode) -> Vec<String> {
+        crate::tray::language_menu_entries(language)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                crate::tray::MenuEntry::Choice(selection, label) if selection.mode == mode => {
+                    Some(label.trim().to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_language_lists_only_its_own_models_for_its_mode() {
+        let settings = Settings::default();
+        let dictionary = Default::default();
+        let view = idle_view(&settings, &dictionary);
         let ctx = egui::Context::default();
         let mut actions = Vec::new();
-        let mut draw = |ui: &mut egui::Ui| speech_model_section(ui, &view, &mut actions);
+        let mut draw =
+            |ui: &mut egui::Ui| speech_model_section(ui, &view, &mut actions, Language::English);
+        let mut output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+        output.textures_delta.clear();
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Speech model for Whole recording")
+        );
+        let english: Vec<String> = labels
+            .iter()
+            .filter(|label| label.contains("(~"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            english,
+            [
+                "Parakeet TDT 0.6B v2 (~660 MB)",
+                "Fluid Speech Mini (~300 MB)",
+                "Whisper Tiny English (~44 MB)",
+                "Fluid Speech Pro (~801 MB)",
+                "BuzzASR English (~1.65 GB)",
+            ]
+        );
+        // The tray's English Whole heading lists the same models.
+        assert_eq!(english, tray_models(Language::English, Mode::Whole));
+        let page_models: Vec<_> = SPEECH_MODEL_OPTIONS
+            .iter()
+            .map(|(model, _, _)| *model)
+            .collect();
+        assert_eq!(page_models, crate::config::ModelChoice::ALL);
+    }
+
+    #[test]
+    fn persian_section_lists_persian_models_and_selects_them() {
+        let settings = Settings::default();
+        let dictionary = Default::default();
+        let view = idle_view(&settings, &dictionary);
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut draw =
+            |ui: &mut egui::Ui| speech_model_section(ui, &view, &mut actions, Language::Persian);
         let mut output = ctx.run_ui(egui::RawInput::default(), &mut draw);
         output.textures_delta.clear();
         let text: Vec<_> = output
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text),
+                egui::Shape::Text(text) => Some(text.clone()),
                 _ => None,
             })
             .collect();
-        let labels: Vec<_> = text.iter().map(|text| text.galley.text()).collect();
-        let expected = [
-            "English models",
-            "Parakeet TDT 0.6B v2 (~660 MB)",
-            "Fluid Speech Mini (~300 MB)",
-            "Whisper Tiny English (~44 MB)",
-            "Nemotron Streaming (~900 MB)",
-            "Moonshine Tiny Streaming (~62 MB including runtime)",
-            "Fluid Speech Pro (~801 MB)",
-            "BuzzASR English (~1.65 GB)",
-            "Persian models",
-            "Persian Nano (Cohere Transcribe) (~660 MB)",
-            "BuzzASR Persian (~1.65 GB)",
-        ];
-        let rendered: Vec<_> = labels
+        let models: Vec<String> = text
             .iter()
-            .copied()
-            .filter(|label| expected.contains(label))
+            .map(|text| text.galley.text().to_owned())
+            .filter(|label| label.contains("(~"))
             .collect();
-        assert_eq!(rendered, expected);
-        let english_end = text
-            .iter()
-            .find(|t| t.galley.text() == expected[7])
-            .unwrap()
-            .pos
-            .y;
-        let persian_start = text
-            .iter()
-            .find(|t| t.galley.text() == expected[8])
-            .unwrap()
-            .pos
-            .y;
-        assert!(output.shapes.iter().any(|shape| matches!(
-            &shape.shape,
-            egui::Shape::LineSegment { points, .. }
-                if points[0].y > english_end && points[0].y < persian_start
-        )));
-        let tray_models: Vec<_> = crate::tray::MODEL_MENU
-            .iter()
-            .map(|(model, _, _)| *model)
-            .collect();
-        let page_models: Vec<_> = SPEECH_MODEL_OPTIONS
-            .iter()
-            .map(|(model, _, _)| *model)
-            .collect();
-        assert_eq!(tray_models, page_models);
-        let nano = text
-            .iter()
-            .find(|t| t.galley.text() == expected[9])
-            .unwrap();
-        let pos = nano.pos + nano.galley.size() / 2.0;
+        assert_eq!(
+            models,
+            [
+                "Persian Nano (Cohere Transcribe) (~660 MB)",
+                "BuzzASR Persian (~1.65 GB)"
+            ]
+        );
+        assert_eq!(models, tray_models(Language::Persian, Mode::Whole));
+        let buzz = text.iter().find(|t| t.galley.text() == models[1]).unwrap();
+        let pos = buzz.pos + buzz.galley.size() / 2.0;
         for pressed in [true, false] {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -1442,8 +1569,69 @@ mod tests {
         }
         assert_eq!(
             actions,
-            vec![PageAction::SelectSpeechModel(SpeechModel::PersianNano)]
+            vec![PageAction::SelectSpeechModel(SpeechModel::BuzzPersian)]
         );
+    }
+
+    #[test]
+    fn persian_mode_section_has_no_live_choice() {
+        let settings = Settings::default();
+        let dictionary = Default::default();
+        let view = idle_view(&settings, &dictionary);
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut draw = |ui: &mut egui::Ui| mode_section(ui, &view, &mut actions, Language::Persian);
+        let mut output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+        output.textures_delta.clear();
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "Whole recording"));
+        assert!(labels.iter().any(|label| label == "Type at pauses"));
+        assert!(!labels.iter().any(|label| label == "Live"), "{labels:?}");
+    }
+
+    #[test]
+    fn live_mode_lists_only_streaming_models() {
+        let mut settings = Settings::default();
+        Selection::new(Mode::Live, SpeechModel::Nemotron)
+            .unwrap()
+            .apply(&mut settings);
+        let dictionary = Default::default();
+        let view = idle_view(&settings, &dictionary);
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut draw =
+            |ui: &mut egui::Ui| speech_model_section(ui, &view, &mut actions, Language::English);
+        let mut output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+        output.textures_delta.clear();
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "Speech model for Live"));
+        let models: Vec<_> = labels
+            .iter()
+            .filter(|label| label.contains("(~"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            models,
+            [
+                "Nemotron Streaming (~900 MB)",
+                "Moonshine Tiny Streaming (~62 MB including runtime)"
+            ]
+        );
+        assert_eq!(models, tray_models(Language::English, Mode::Live));
     }
 
     #[test]

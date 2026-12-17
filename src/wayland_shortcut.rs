@@ -15,8 +15,36 @@ use global_hotkey::HotKeyState;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, Message, MessageStream, Proxy};
 
+use crate::config::Language;
+
 pub(crate) const APP_ID: &str = "io.github.saostad.Dictate";
+/// The English portal action (its id predates per-language shortcuts).
 pub(crate) const ACTION_ID: &str = "dictation";
+/// The Persian portal action.
+pub(crate) const PERSIAN_ACTION_ID: &str = "dictation-persian";
+
+/// The portal action of `language`'s shortcut.
+pub(crate) const fn action_id(language: Language) -> &'static str {
+    match language {
+        Language::English => ACTION_ID,
+        Language::Persian => PERSIAN_ACTION_ID,
+    }
+}
+
+/// The language whose portal action is `action`, if any.
+fn action_language(action: &str) -> Option<Language> {
+    Language::ALL
+        .into_iter()
+        .find(|language| action_id(*language) == action)
+}
+
+/// What the desktop shows for each action.
+const fn action_description(language: Language) -> &'static str {
+    match language {
+        Language::English => "Dictate: tap to toggle, hold to talk",
+        Language::Persian => "Dictate Persian: tap to toggle, hold to talk",
+    }
+}
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
@@ -25,10 +53,12 @@ type Shortcuts = Vec<(String, Properties)>;
 
 #[derive(Debug)]
 pub(crate) enum Event {
-    Ready(Option<String>),
+    /// The actions are registered, with the keys the desktop bound to each
+    /// (`None`: assign them in the desktop's Keyboard Shortcuts settings).
+    Ready(Vec<(Language, Option<String>)>),
     Unavailable(String),
     Notice(String),
-    Trigger(HotKeyState),
+    Trigger(Language, HotKeyState),
 }
 
 /// One connection/session per daemon. Dropping it cancels pending requests,
@@ -40,8 +70,10 @@ pub(crate) struct Portal {
 }
 
 impl Portal {
+    /// Register one action per entry in `preferred`: a language and the
+    /// keys suggested for it.
     pub(crate) fn start(
-        preferred: String,
+        preferred: Vec<(Language, String)>,
         previous: Option<Self>,
         emit: impl Fn(Event) + Send + 'static,
     ) -> Self {
@@ -223,7 +255,7 @@ impl std::error::Error for SetupRejected {}
 
 async fn serve(
     connection: &Connection,
-    preferred: &str,
+    preferred: &[(Language, String)],
     configure: &Receiver<()>,
     emit: &impl Fn(Event),
     session_handle: &mut Option<OwnedObjectPath>,
@@ -280,17 +312,18 @@ async fn serve(
         OwnedObjectPath::try_from(String::try_from(session)?)?
     };
     *session_handle = Some(session.clone());
-    let preferred = hyprland::shortcut(preferred)?.portal;
-    let shortcuts = vec![(
-        ACTION_ID,
-        HashMap::from([
-            (
-                "description",
-                Value::from("Dictate: tap to toggle, hold to talk"),
-            ),
-            ("preferred_trigger", Value::from(preferred.as_str())),
-        ]),
-    )];
+    let mut shortcuts = Vec::new();
+    for (language, keys) in preferred {
+        let keys = hyprland::shortcut(keys)?.portal;
+        shortcuts.push((
+            action_id(*language),
+            HashMap::from([
+                ("description", Value::from(action_description(*language))),
+                ("preferred_trigger", Value::from(keys)),
+            ]),
+        ));
+    }
+    let languages: Vec<Language> = preferred.iter().map(|(language, _)| *language).collect();
     let options = HashMap::from([("handle_token", Value::from("dictate_bind"))]);
     let request: OwnedObjectPath = proxy
         .call("BindShortcuts", &(&session, shortcuts, "", options))
@@ -301,7 +334,7 @@ async fn serve(
         .context("Missing portal shortcut list")?
         .try_into()?;
     let mut gate = PressGate::default();
-    emit(Event::Ready(trigger_description(shortcuts)?));
+    emit(Event::Ready(trigger_descriptions(shortcuts, &languages)?));
     loop {
         enum Input {
             Signal(Option<zbus::Result<Message>>),
@@ -327,7 +360,7 @@ async fn serve(
                     Some("Activated" | "Deactivated") => {
                         let (source, action, _, _): (OwnedObjectPath, String, u64, Properties) =
                             message.body().deserialize()?;
-                        if let Some(state) = gate.feed(
+                        if let Some((language, state)) = gate.feed(
                             source.as_str(),
                             session.as_str(),
                             &action,
@@ -335,14 +368,14 @@ async fn serve(
                                 .member()
                                 .is_some_and(|member| member.as_str() == "Activated"),
                         ) {
-                            emit(Event::Trigger(state));
+                            emit(Event::Trigger(language, state));
                         }
                     }
                     Some("ShortcutsChanged") => {
                         let (source, shortcuts): (OwnedObjectPath, Shortcuts) =
                             message.body().deserialize()?;
                         if source == session {
-                            emit(Event::Ready(trigger_description(shortcuts)?));
+                            emit(Event::Ready(trigger_descriptions(shortcuts, &languages)?));
                         }
                     }
                     _ => {}
@@ -389,21 +422,37 @@ async fn serve(
     }
 }
 
-fn trigger_description(shortcuts: Shortcuts) -> Result<Option<String>> {
-    let (_, mut data) = shortcuts
-        .into_iter()
-        .find(|(id, _)| id == ACTION_ID)
-        .context("The desktop did not register the dictation action")?;
-    Ok(data
-        .remove("trigger_description")
-        .and_then(|value| String::try_from(value).ok())
-        .filter(|value| !value.trim().is_empty()))
+/// The keys the desktop bound to each requested language's action.
+fn trigger_descriptions(
+    shortcuts: Shortcuts,
+    languages: &[Language],
+) -> Result<Vec<(Language, Option<String>)>> {
+    let mut found = Vec::new();
+    for language in languages {
+        let (_, data) = shortcuts
+            .iter()
+            .find(|(id, _)| id == action_id(*language))
+            .with_context(|| {
+                format!(
+                    "The desktop did not register the {} dictation action",
+                    language.display_name()
+                )
+            })?;
+        let trigger = data
+            .get("trigger_description")
+            .and_then(|value| value.try_clone().ok())
+            .and_then(|value| String::try_from(value).ok())
+            .filter(|value| !value.trim().is_empty());
+        found.push((*language, trigger));
+    }
+    Ok(found)
 }
 
-/// Ignore foreign sessions/actions, duplicate keydown, and unmatched release.
+/// Ignore foreign sessions/actions, duplicate keydown, and unmatched release,
+/// separately for each language's action.
 #[derive(Default)]
 struct PressGate {
-    down: bool,
+    down: [bool; 2],
 }
 impl PressGate {
     fn feed(
@@ -412,16 +461,21 @@ impl PressGate {
         session: &str,
         action: &str,
         down: bool,
-    ) -> Option<HotKeyState> {
-        if source != session || action != ACTION_ID || self.down == down {
+    ) -> Option<(Language, HotKeyState)> {
+        let language = action_language(action)?;
+        let held = &mut self.down[language as usize];
+        if source != session || *held == down {
             return None;
         }
-        self.down = down;
-        Some(if down {
-            HotKeyState::Pressed
-        } else {
-            HotKeyState::Released
-        })
+        *held = down;
+        Some((
+            language,
+            if down {
+                HotKeyState::Pressed
+            } else {
+                HotKeyState::Released
+            },
+        ))
     }
 }
 
@@ -477,20 +531,30 @@ mod tests {
     #[test]
     fn portal_events_require_session_action_and_balanced_edges() {
         let mut gate = PressGate::default();
+        let english = Language::English;
         assert_eq!(gate.feed("foreign", "ours", ACTION_ID, true), None);
         assert_eq!(gate.feed("ours", "ours", "other", true), None);
         assert_eq!(gate.feed("ours", "ours", ACTION_ID, false), None);
         assert_eq!(
             gate.feed("ours", "ours", ACTION_ID, true),
-            Some(HotKeyState::Pressed)
+            Some((english, HotKeyState::Pressed))
         );
         assert_eq!(gate.feed("ours", "ours", ACTION_ID, true), None);
+        // The Persian action has its own press state.
+        assert_eq!(
+            gate.feed("ours", "ours", PERSIAN_ACTION_ID, true),
+            Some((Language::Persian, HotKeyState::Pressed))
+        );
         assert_eq!(gate.feed("foreign", "ours", ACTION_ID, false), None);
         assert_eq!(
             gate.feed("ours", "ours", ACTION_ID, false),
-            Some(HotKeyState::Released)
+            Some((english, HotKeyState::Released))
         );
         assert_eq!(gate.feed("ours", "ours", ACTION_ID, false), None);
+        assert_eq!(
+            gate.feed("ours", "ours", PERSIAN_ACTION_ID, false),
+            Some((Language::Persian, HotKeyState::Released))
+        );
     }
     #[test]
     fn only_actual_portal_description_is_reported() {
@@ -498,24 +562,35 @@ mod tests {
             "trigger_description".into(),
             OwnedValue::from(zbus::zvariant::Str::from("Ctrl+Alt+D")),
         )]);
+        let english = [Language::English];
         assert_eq!(
-            trigger_description(vec![(ACTION_ID.into(), data)])
-                .unwrap()
-                .as_deref(),
-            Some("Ctrl+Alt+D")
+            trigger_descriptions(vec![(ACTION_ID.into(), data)], &english).unwrap(),
+            vec![(Language::English, Some("Ctrl+Alt+D".to_string()))]
         );
         assert_eq!(
-            trigger_description(vec![(ACTION_ID.into(), HashMap::new())]).unwrap(),
-            None
+            trigger_descriptions(
+                vec![
+                    (ACTION_ID.into(), HashMap::new()),
+                    (PERSIAN_ACTION_ID.into(), HashMap::new())
+                ],
+                &Language::ALL
+            )
+            .unwrap(),
+            vec![(Language::English, None), (Language::Persian, None)]
         );
-        assert!(trigger_description(vec![("other".into(), HashMap::new())]).is_err());
+        assert!(trigger_descriptions(vec![("other".into(), HashMap::new())], &english).is_err());
+        // A requested Persian action must be registered too.
+        assert!(
+            trigger_descriptions(vec![(ACTION_ID.into(), HashMap::new())], &Language::ALL).is_err()
+        );
     }
 
     #[test]
     #[ignore = "requires a running desktop GlobalShortcuts portal"]
     fn native_portal_registration_and_cleanup() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let portal = Portal::start(crate::hotkey::DEFAULT_HOTKEY.into(), None, move |event| {
+        let preferred = vec![(Language::English, crate::hotkey::DEFAULT_HOTKEY.to_string())];
+        let portal = Portal::start(preferred, None, move |event| {
             let _ = tx.send(event);
         });
         match rx

@@ -32,7 +32,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-pub(crate) use crate::selection::{DictationMode, ModelChoice, Selection};
+pub(crate) use crate::selection::{
+    DictationMode, Language, ModeModels, ModelChoice, PersianProfile, Selection,
+};
 use anyhow::Context;
 
 /// Backend dispatch codes, including the legacy Moonshine code. User-facing
@@ -332,6 +334,14 @@ pub(crate) struct Settings {
     pub microphone: String,
     pub gpu: bool,
     pub server: crate::server_settings::ServerSettings,
+    /// The model last used in each mode; the current mode's slot always
+    /// matches the current selection.
+    pub mode_models: ModeModels,
+    /// The Persian shortcut's own mode, models and shortcut.
+    pub persian: PersianProfile,
+    /// Load each language's model when Dictate starts, so the first
+    /// dictation needs no wait. Off: each loads on its first use.
+    pub load_models_at_start: bool,
 }
 
 impl Default for Settings {
@@ -347,6 +357,9 @@ impl Default for Settings {
             microphone: String::new(),
             gpu: true,
             server: Default::default(),
+            mode_models: ModeModels::default(),
+            persian: PersianProfile::default(),
+            load_models_at_start: true,
         }
     }
 }
@@ -663,6 +676,10 @@ fn text_names_persian_2b(text: &str) -> bool {
     })
 }
 
+/// Backup-name reason of the migration that moves a Persian model out of
+/// the English settings into the Persian shortcut's own profile.
+pub(crate) const PERSIAN_PROFILE_MIGRATION: &str = "persian-profile";
+
 /// Rewrite only legacy streaming selections and the removed Persian 2B,
 /// preserving a complete backup.
 /// Ordinary loads and CLI commands stay read-only; the daemon calls this once.
@@ -681,15 +698,24 @@ fn migrate_selection_at(path: &Path, settings: &Settings) -> anyhow::Result<Opti
     };
     let mut raw_mode = None;
     let mut raw_model = None;
+    let mut english_names_persian = false;
     for line in text.lines() {
         let Some((key, value)) = strip_comment(line).split_once('=') else {
             continue;
         };
         if let Ok(value) = parse_string(value.trim()) {
+            let model = ModelChoice::parse(current_model_name(&value));
             match key.trim() {
                 "mode" => raw_mode = Mode::parse(&value),
                 "model" => raw_model = ModelChoice::parse(&value),
                 _ => {}
+            }
+            if matches!(
+                key.trim(),
+                "model" | "batch_model" | "whole_model" | "pauses_model"
+            ) && model.is_some_and(|model| model.language() == Language::Persian)
+            {
+                english_names_persian = true;
             }
         }
     }
@@ -698,6 +724,8 @@ fn migrate_selection_at(path: &Path, settings: &Settings) -> anyhow::Result<Opti
             && raw_model.is_none_or(|model| model.batch_model().is_some()));
     let reason = if legacy {
         "mode-model-split"
+    } else if english_names_persian {
+        PERSIAN_PROFILE_MIGRATION
     } else if text_names_persian_2b(&text) {
         "persian-nano"
     } else {
@@ -765,6 +793,9 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
     let mut settings = Settings::default();
     let mut chosen_model = None;
     let mut batch_model = None;
+    let mut mode_models: [Option<ModelChoice>; 3] = [None; 3];
+    let mut persian_mode = None;
+    let mut persian_models: [Option<ModelChoice>; 2] = [None; 2];
     for (index, raw_line) in text.lines().enumerate() {
         let line_number = index + 1;
         let line = strip_comment(raw_line).trim();
@@ -847,6 +878,80 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                 })?;
                 batch_model = Some(SpeechModel::parse(current_model_name(&parsed)).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro, whisper, persian-nano, buzz-english or buzz-persian"))?);
             }
+            "whole_model" | "pauses_model" | "live_model" => {
+                let mode = match key {
+                    "whole_model" => DictationMode::Whole,
+                    "pauses_model" => DictationMode::Pauses,
+                    _ => DictationMode::Live,
+                };
+                let parsed = parse_string(value).map_err(|problem| {
+                    format!(
+                        "config.toml line {line_number}: invalid value for \"{key}\": {problem}"
+                    )
+                })?;
+                let model = ModelChoice::parse(current_model_name(&parsed))
+                    .filter(|model| model.supports(mode))
+                    .ok_or_else(|| {
+                        let expected = if mode == DictationMode::Live {
+                            "\"nemotron\" or \"moonshine\""
+                        } else {
+                            "\"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\""
+                        };
+                        format!(
+                            "config.toml line {line_number}: invalid value for \"{key}\": expected {expected}"
+                        )
+                    })?;
+                mode_models[mode as usize] = Some(model);
+            }
+            "persian_mode" => {
+                let parsed = parse_string(value).map_err(|problem| {
+                    format!(
+                        "config.toml line {line_number}: invalid value for \"persian_mode\": {problem}"
+                    )
+                })?;
+                persian_mode = Some(
+                    DictationMode::parse(&parsed)
+                        .filter(|mode| Language::Persian.supports(*mode))
+                        .ok_or_else(|| {
+                            format!(
+                                "config.toml line {line_number}: invalid value for \"persian_mode\": expected \"whole\" or \"pauses\""
+                            )
+                        })?,
+                );
+            }
+            "persian_whole_model" | "persian_pauses_model" => {
+                let parsed = parse_string(value).map_err(|problem| {
+                    format!(
+                        "config.toml line {line_number}: invalid value for \"{key}\": {problem}"
+                    )
+                })?;
+                let model = ModelChoice::parse(current_model_name(&parsed))
+                    .filter(|model| model.language() == Language::Persian)
+                    .ok_or_else(|| {
+                        format!(
+                            "config.toml line {line_number}: invalid value for \"{key}\": expected \"persian-nano\" or \"buzz-persian\""
+                        )
+                    })?;
+                persian_models[usize::from(key == "persian_pauses_model")] = Some(model);
+            }
+            "persian_hotkey" => {
+                settings.persian.hotkey = parse_string(value).map_err(|problem| {
+                    format!(
+                        "config.toml line {line_number}: invalid value for \"persian_hotkey\": {problem}"
+                    )
+                })?;
+            }
+            "load_models_at_start" => {
+                settings.load_models_at_start = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "config.toml line {line_number}: invalid value for \"load_models_at_start\": expected true or false"
+                        ));
+                    }
+                };
+            }
             "inference_threads" => {
                 let parsed = parse_string(value).map_err(|problem| {
                     format!(
@@ -907,6 +1012,57 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
     {
         settings.model = batch;
     }
+    // Files written before per-mode memory existed: Whole and Pauses start
+    // from the last batch model, Live from its default.
+    let english_default = ModeModels::default();
+    let last_batch = Selection::from_runtime(Mode::Whole, settings.model).model;
+    // Persian models used to share the English settings. Move them to the
+    // Persian profile (unless the file already has one) and give English
+    // its default model in their place.
+    let persian_keys = persian_mode.is_some() || persian_models.iter().any(Option::is_some);
+    let current = Selection::from_settings(&settings);
+    if current.language() == Language::Persian && !persian_keys {
+        persian_mode = Some(current.mode);
+        persian_models[usize::from(current.mode == DictationMode::Pauses)] = Some(current.model);
+    }
+    for mode in [DictationMode::Whole, DictationMode::Pauses] {
+        let index = usize::from(mode == DictationMode::Pauses);
+        let slot = &mut mode_models[mode as usize];
+        let model = slot.unwrap_or(last_batch);
+        if model.language() == Language::Persian {
+            if !persian_keys && persian_models[index].is_none() {
+                persian_models[index] = Some(model);
+            }
+            *slot = Some(english_default.get(mode));
+        } else {
+            *slot = Some(model);
+        }
+    }
+    settings.mode_models = ModeModels {
+        whole: mode_models[DictationMode::Whole as usize].unwrap_or(english_default.whole),
+        pauses: mode_models[DictationMode::Pauses as usize].unwrap_or(english_default.pauses),
+        live: mode_models[DictationMode::Live as usize].unwrap_or(english_default.live),
+    };
+    if last_batch.language() == Language::Persian {
+        // The English Whole/Pauses model (also kept while Live is current).
+        settings.model = settings
+            .mode_models
+            .whole
+            .batch_model()
+            .expect("Whole models are batch models");
+    }
+    if current.language() == Language::Persian {
+        // English keeps its mode and takes that mode's English model.
+        let (english, _) = Selection::for_mode(current.mode, settings.mode_models);
+        settings.mode = english.runtime_mode();
+        settings.model = english.model.batch_model().expect("Whole/Pauses model");
+    }
+    let current = Selection::from_settings(&settings);
+    settings.mode_models.set(current.mode, current.model)?;
+    let defaults = PersianProfile::default();
+    settings.persian.mode = persian_mode.unwrap_or(defaults.mode);
+    settings.persian.whole = persian_models[0].unwrap_or(defaults.whole);
+    settings.persian.pauses = persian_models[1].unwrap_or(defaults.pauses);
     Ok(settings)
 }
 
@@ -964,7 +1120,7 @@ fn escape(value: &str) -> String {
 fn render(settings: &Settings) -> String {
     let selection = Selection::from_settings(settings);
     let mut text = format!(
-        "# Play a short tone when recording starts and stops.\nsounds = {}\n# Show desktop notifications for errors and empty recordings.\nnotifications = {}\n# Dictation mode: \"whole\" (type once at stop), \"pauses\" (type at pauses), or \"live\" (stream while speaking).\nmode = \"{}\"\n# Speech model for whole/pauses: \"standard\" (Parakeet), \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\" (Persian), \"buzz-english\" or \"buzz-persian\" (BuzzASR). Live: \"nemotron\" or \"moonshine\".\nmodel = \"{}\"\n# Inference threads: \"auto\" (Whisper up to 2, Moonshine single-thread), \"1\" or \"2\" (Moonshine 2 = default threading, not exactly 2). Restart the daemon after changing it.\ninference_threads = \"{}\"\n# Free the speech model's memory after this many idle minutes: \"never\", \"5\", \"20\" (default), \"30\" or \"60\". The next recording reloads it.\nunload_after = \"{}\"\n# Global hotkey: tap to toggle, hold to talk. macOS names: Cmd, Option, Ctrl, Shift (e.g. Cmd+Option+Space); modifier-only shortcuts (at least two modifiers, macOS only, need Input Monitoring; pressing another key cancels).\nhotkey = \"{}\"\n# Microphone: \"\" means the system default input, or a device id (see \"dictate mics\").\nmicrophone = \"{}\"\n",
+        "# Play a short tone when recording starts and stops.\nsounds = {}\n# Show desktop notifications for errors and empty recordings.\nnotifications = {}\n# Dictation mode: \"whole\" (type once at stop), \"pauses\" (type at pauses), or \"live\" (stream while speaking).\nmode = \"{}\"\n# English speech model for whole/pauses: \"standard\" (Parakeet), \"fluid\", \"fluid-pro\", \"whisper\" or \"buzz-english\" (BuzzASR). Live: \"nemotron\" or \"moonshine\". Persian has its own keys below.\nmodel = \"{}\"\n# Inference threads: \"auto\" (Whisper up to 2, Moonshine single-thread), \"1\" or \"2\" (Moonshine 2 = default threading, not exactly 2). Restart the daemon after changing it.\ninference_threads = \"{}\"\n# Free the speech model's memory after this many idle minutes: \"never\", \"5\", \"20\" (default), \"30\" or \"60\". The next recording reloads it.\nunload_after = \"{}\"\n# English shortcut: tap to toggle, hold to talk. macOS names: Cmd, Option, Ctrl, Shift (e.g. Cmd+Option+Space); modifier-only shortcuts (at least two modifiers, macOS only, need Input Monitoring; pressing another key cancels).\nhotkey = \"{}\"\n# Microphone: \"\" means the system default input, or a device id (see \"dictate mics\").\nmicrophone = \"{}\"\n",
         settings.sounds,
         settings.notifications,
         selection.mode.as_str(),
@@ -977,6 +1133,24 @@ fn render(settings: &Settings) -> String {
     if settings.mode.is_streaming() {
         text.push_str(&format!("# Last Whole/Pauses model, retained for returning from Live and startup fallback.\nbatch_model = \"{}\"\n", settings.model.as_str()));
     }
+    let mut remembered = settings.mode_models;
+    remembered
+        .set(selection.mode, selection.model)
+        .expect("a Selection is always a compatible pair");
+    text.push_str(&format!(
+        "# Model each mode switches to: the one you last used in it.\nwhole_model = \"{}\"\npauses_model = \"{}\"\nlive_model = \"{}\"\n",
+        remembered.whole.as_str(),
+        remembered.pauses.as_str(),
+        remembered.live.as_str()
+    ));
+    text.push_str(&format!(
+        "# Persian shortcut: its own mode (\"whole\" or \"pauses\"), model for each mode (\"persian-nano\" or \"buzz-persian\") and shortcut (\"off\" turns it off).\npersian_mode = \"{}\"\npersian_whole_model = \"{}\"\npersian_pauses_model = \"{}\"\npersian_hotkey = \"{}\"\n# Load each shortcut's speech model when Dictate starts (true), or on its first use (false).\nload_models_at_start = {}\n",
+        settings.persian.mode.as_str(),
+        settings.persian.whole.as_str(),
+        settings.persian.pauses.as_str(),
+        escape(&settings.persian.hotkey),
+        settings.load_models_at_start
+    ));
     text.push_str(&format!(
         "# Use the GPU for Whisper and supported ONNX encoders when one is available. Applies the next time a model loads.\ngpu = {}\n",
         settings.gpu
@@ -1342,6 +1516,18 @@ mod tests {
                 microphone: "pulseaudio:alsa_input.pci".to_string(),
                 gpu: false,
                 server: Default::default(),
+                mode_models: ModeModels {
+                    whole: ModelChoice::Whisper,
+                    pauses: ModelChoice::Fluid,
+                    live: ModelChoice::Moonshine,
+                },
+                persian: PersianProfile {
+                    mode: DictationMode::Pauses,
+                    whole: ModelChoice::BuzzPersian,
+                    pauses: ModelChoice::PersianNano,
+                    hotkey: "off".to_string(),
+                },
+                load_models_at_start: false,
             },
             Settings {
                 mode: Mode::Live,
@@ -1350,6 +1536,7 @@ mod tests {
                 ..Settings::default()
             },
         ] {
+            let settings = remembering_current(settings);
             let text = render(&settings);
             assert_eq!(parse(&text).unwrap(), settings, "round trip failed");
         }
@@ -1359,15 +1546,13 @@ mod tests {
                 SpeechModel::Fluid,
                 SpeechModel::Whisper,
                 SpeechModel::FluidPro,
-                SpeechModel::PersianNano,
                 SpeechModel::BuzzEnglish,
-                SpeechModel::BuzzPersian,
             ] {
-                let settings = Settings {
+                let settings = remembering_current(Settings {
                     mode,
                     model,
                     ..Settings::default()
-                };
+                });
                 let text = render(&settings);
                 let restored = parse(&text).unwrap();
                 assert_eq!(restored, settings, "lost selection or fallback: {text}");
@@ -1377,6 +1562,148 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Settings as a successful switch leaves them: the current mode
+    /// remembers the current model.
+    fn remembering_current(mut settings: Settings) -> Settings {
+        Selection::from_settings(&settings).apply(&mut settings);
+        settings
+    }
+
+    #[test]
+    fn per_mode_models_round_trip_and_follow_the_current_selection() {
+        let settings = parse(
+            "mode = \"pauses\"\nmodel = \"whisper\"\nwhole_model = \"fluid\"\npauses_model = \"standard\"\nlive_model = \"moonshine\"\n",
+        )
+        .unwrap();
+        // The current selection wins over a stale slot for the same mode.
+        assert_eq!(
+            settings.mode_models,
+            ModeModels {
+                whole: ModelChoice::Fluid,
+                pauses: ModelChoice::Whisper,
+                live: ModelChoice::Moonshine,
+            }
+        );
+        let text = render(&settings);
+        assert!(text.contains("whole_model = \"fluid\""), "{text}");
+        assert!(text.contains("pauses_model = \"whisper\""), "{text}");
+        assert!(text.contains("live_model = \"moonshine\""), "{text}");
+        assert_eq!(parse(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn files_without_per_mode_models_start_from_the_last_batch_model() {
+        let settings =
+            parse("mode = \"live\"\nmodel = \"nemotron\"\nbatch_model = \"fluid\"\n").unwrap();
+        assert_eq!(
+            settings.mode_models,
+            ModeModels {
+                whole: ModelChoice::Fluid,
+                pauses: ModelChoice::Fluid,
+                live: ModelChoice::Nemotron,
+            }
+        );
+    }
+
+    #[test]
+    fn a_persian_main_model_moves_to_the_persian_profile() {
+        let settings =
+            parse("mode = \"pauses\"\nmodel = \"persian-nano\"\nhotkey = \"F8\"\n").unwrap();
+        assert_eq!(
+            settings.persian.selection(),
+            Selection::new(DictationMode::Pauses, ModelChoice::PersianNano).unwrap()
+        );
+        assert_eq!(settings.persian.hotkey, PersianProfile::default().hotkey);
+        // English keeps its mode with its default model.
+        assert_eq!(
+            Selection::from_settings(&settings),
+            Selection::new(DictationMode::Pauses, ModelChoice::Parakeet).unwrap()
+        );
+        assert_eq!(settings.model, SpeechModel::Standard);
+        let text = render(&settings);
+        assert!(text.contains("model = \"standard\""), "{text}");
+        assert!(text.contains("persian_mode = \"pauses\""), "{text}");
+        assert!(
+            text.contains("persian_pauses_model = \"persian-nano\""),
+            "{text}"
+        );
+        assert_eq!(parse(&text).unwrap(), settings);
+        // Live kept a Persian batch model: English Whole/Pauses get theirs.
+        let live = parse("mode = \"live\"\nmodel = \"nemotron\"\nbatch_model = \"buzz-persian\"\n")
+            .unwrap();
+        assert_eq!(live.model, SpeechModel::Standard);
+        assert_eq!(live.persian.whole, ModelChoice::BuzzPersian);
+        assert_eq!(
+            Selection::from_settings(&live),
+            Selection::new(DictationMode::Live, ModelChoice::Nemotron).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_existing_persian_profile_is_kept_over_a_legacy_persian_model() {
+        let settings = parse(
+            "model = \"persian-nano\"\npersian_mode = \"whole\"\npersian_whole_model = \"buzz-persian\"\n",
+        )
+        .unwrap();
+        assert_eq!(settings.persian.whole, ModelChoice::BuzzPersian);
+        assert_eq!(settings.model, SpeechModel::Standard);
+    }
+
+    #[test]
+    fn persian_keys_and_load_at_start_validate() {
+        let settings = parse(
+            "persian_mode = \"pauses\"\npersian_pauses_model = \"buzz-persian\"\npersian_hotkey = \"off\"\nload_models_at_start = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            settings.persian.selection(),
+            Selection::new(DictationMode::Pauses, ModelChoice::BuzzPersian).unwrap()
+        );
+        assert!(!settings.persian.enabled());
+        assert!(!settings.load_models_at_start);
+        assert!(Settings::default().load_models_at_start);
+        assert!(Settings::default().persian.enabled());
+        let err = parse("persian_mode = \"live\"\n").unwrap_err();
+        assert!(err.contains("\"persian_mode\""), "{err}");
+        let err = parse("persian_whole_model = \"standard\"\n").unwrap_err();
+        assert!(err.contains("persian-nano"), "{err}");
+        assert!(parse("load_models_at_start = yes\n").is_err());
+    }
+
+    #[test]
+    fn migration_moves_a_persian_main_model_with_a_backup() {
+        let path = fresh_path("persian-profile");
+        let original = "mode = \"whole\"\nmodel = \"persian-nano\"\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+        let settings = parse(original).unwrap();
+        let backup = migrate_selection_at(&path, &settings).unwrap().unwrap();
+        assert!(
+            backup.to_string_lossy().contains(PERSIAN_PROFILE_MIGRATION),
+            "{}",
+            backup.display()
+        );
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse(&migrated).unwrap(), settings);
+        // Already migrated: nothing more to do.
+        assert_eq!(migrate_selection_at(&path, &settings).unwrap(), None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn per_mode_models_reject_incompatible_models() {
+        let err = parse("live_model = \"standard\"\n").unwrap_err();
+        assert!(
+            err.contains("line 1") && err.contains("\"live_model\""),
+            "{err}"
+        );
+        assert!(err.contains("nemotron"), "{err}");
+        let err = parse("whole_model = \"moonshine\"\n").unwrap_err();
+        assert!(err.contains("\"whole_model\""), "{err}");
+        assert!(parse("pauses_model = \"bogus\"\n").is_err());
     }
 
     #[test]
@@ -1575,7 +1902,12 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, original).unwrap();
             let settings = parse(original).unwrap();
-            assert_eq!(settings.model, SpeechModel::PersianNano);
+            // Persian Nano replaces Persian 2B, in the Persian profile.
+            assert!(
+                [settings.persian.whole, settings.persian.pauses]
+                    .contains(&ModelChoice::PersianNano)
+            );
+            assert_eq!(settings.model, SpeechModel::Standard);
             let backup = migrate_selection_at(&path, &settings).unwrap().unwrap();
             assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
             let migrated = std::fs::read_to_string(&path).unwrap();
@@ -1603,12 +1935,15 @@ mod tests {
             microphone: String::new(),
             gpu: true,
             server: Default::default(),
+            mode_models: ModeModels::default(),
+            persian: PersianProfile::default(),
+            load_models_at_start: true,
         };
         save_to(&path, &settings).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Play a short tone"), "unexpected:\n{text}");
         assert!(
-            text.contains("# Speech model for whole"),
+            text.contains("# English speech model for whole"),
             "unexpected:\n{text}"
         );
         assert_eq!(parse(&text).unwrap(), settings);

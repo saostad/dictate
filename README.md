@@ -244,10 +244,26 @@ or global hotkey:
 
 ```sh
 dictate daemon
-dictate toggle   # start/stop recording
-dictate status   # idle, recording or transcribing
-dictate settings # open the Settings window
+dictate toggle            # start/stop English dictation
+dictate toggle --persian  # start/stop Persian dictation
+dictate status            # idle, recording or transcribing
+dictate settings          # open the Settings window
 ```
+
+### English and Persian shortcuts
+
+English and Persian each have their own shortcut, mode and speech model.
+Press the English shortcut (default Ctrl+Shift+Space) to dictate English,
+and the Persian one to dictate Persian (Farsi): Command+Shift+Space on
+macOS, Ctrl+Alt+Space on Windows and Linux. Set the Persian shortcut to
+**Off** in Settings if you don't dictate Persian. While one language is
+recording or transcribing, the other's shortcut is ignored. `dictate stop`
+and `dictate cancel` act on whichever language is recording.
+
+Both models can stay in memory at the same time, so switching languages
+needs no wait. Each is freed on its own after the **Free model memory**
+time, so a language you are not using doesn't hold memory. The first Persian
+dictation downloads the Persian model if it was never downloaded.
 
 On Linux and macOS, control commands other than `status` start the daemon
 automatically if needed (its output goes to the log below) and wait up to
@@ -271,10 +287,12 @@ legacy `hyprland.conf` configs are supported. The action receives both press
 and release events, so tap-to-toggle and hold-to-talk work without spawning
 a process on each key event.
 
-For manual setup, Hyprland Lua uses:
+For manual setup, Hyprland Lua uses (the Persian action is
+`dictation-persian`):
 
 ```lua
 hl.bind("CTRL + SHIFT + space", hl.dsp.global("io.github.saostad.Dictate:dictation"))
+hl.bind("CTRL + ALT + space", hl.dsp.global("io.github.saostad.Dictate:dictation-persian"))
 ```
 
 Keep the daemon running for the portal action to exist. Settings reports
@@ -285,6 +303,7 @@ Alternatively, bind the control commands yourself. Legacy Hyprland
 
 ```conf
 bind = SUPER, D, exec, dictate toggle
+bind = SUPER, F, exec, dictate toggle --persian
 ```
 
 Push-to-talk:
@@ -301,9 +320,17 @@ Shortcuts.
 
 `dictate daemon` shows a tray icon: grey when idle, red while recording,
 amber while transcribing. Its menu shows the live state (with the microphone
-and mode in the tooltip), starts/stops/cancels dictation, switches dictation
-mode, speech model and inference threads, opens the Settings window, and
-quits the daemon.
+and mode in the tooltip), starts (English) or stops/cancels dictation,
+switches each language's mode and speech model, inference threads and model
+memory, opens the Settings window, and quits the daemon.
+
+Mode and model are chosen together, per language: the **English** and
+**Persian** submenus (each labelled with its shortcut) list every mode that
+language supports, with the models for that mode under it and their
+approximate download sizes. The language's current mode is marked with ✓ and
+its model is checked. A model that works in several modes appears under each
+of them. Persian has no Live model, so its submenu offers Whole recording and
+Type at pauses.
 Without a tray host the daemon logs `dictate: no tray icon` once and keeps
 running headless.
 
@@ -315,22 +342,31 @@ restarting the daemon:
 
 - **Microphone**: pick the microphone (or the system default) and see which
   one the last recording used.
-- **Speech model**: Parakeet TDT 0.6B v2, Fluid Speech Mini, Fluid Speech Pro,
-  Whisper Tiny English, Persian Nano, BuzzASR English, BuzzASR
-  Persian, Nemotron Streaming, or Moonshine Tiny Streaming. Each has a
-  short explanation of its speed, accuracy, and memory trade-offs. English
-  models appear above Persian models, separated by a divider, with approximate
-  download sizes in parentheses next to each name.
-- **Dictation mode**: Whole recording, Type at pauses, or Live. Unsupported
-  modes are disabled for the selected model. Choosing a different model
-  selects a compatible mode automatically when needed.
-- **Inference threads**: Auto, 1, or 2 threads for Whisper and Moonshine.
-  Auto uses up to two threads for Whisper and single-thread for Moonshine.
-  Moonshine's explicit 2 means its default threading, not exactly two.
-  Restart the daemon after changing this setting.
-- **Shortcut**: choose a preset or record your own keys, including on Wayland.
-  Hyprland setup checks conflicts and backs up the user config; other
-  Wayland desktops confirm the actual binding through their portal.
+- **English** and **Persian**: each has its own
+  - **Shortcut**: choose a preset or record your own keys, including on
+    Wayland. The Persian shortcut can also be **Off**; the two can't share
+    keys. Hyprland setup checks conflicts and backs up the user config; other
+    Wayland desktops confirm the actual binding through their portal.
+  - **Dictation mode**: Whole recording, Type at pauses, or Live (English
+    only). Each mode remembers the speech model you last used in it, so
+    choosing a mode switches back to that model.
+  - **Speech model for <mode>**: only that language's models that support
+    the chosen mode. English: Parakeet TDT 0.6B v2, Fluid Speech Mini, Fluid
+    Speech Pro, Whisper Tiny English and BuzzASR English for Whole and Pauses;
+    Nemotron Streaming and Moonshine Tiny Streaming for Live. Persian: Persian
+    Nano and BuzzASR Persian. Each has a short explanation of its speed,
+    accuracy, and memory trade-offs, with its approximate download size.
+- **Speech models**:
+  - **Load models when Dictate starts** (on by default): both languages'
+    models are ready when Dictate starts, so the first dictation needs no
+    wait. Off: each loads on its first use; your speech is recorded meanwhile.
+    Applies at the next start.
+  - **Free model memory**: frees each language's model separately after it
+    has been unused this long.
+  - **Inference threads**: Auto, 1, or 2 threads for Whisper and Moonshine.
+    Auto uses up to two threads for Whisper and single-thread for Moonshine.
+    Moonshine's explicit 2 means its default threading, not exactly two.
+    Restart the daemon after changing this setting.
 - **General**: start at login, sound cues, notifications, and GPU acceleration
   for Whisper and supported Windows ONNX models.
 - **Dictionary**: shows how many word replacements are active and opens
@@ -345,8 +381,12 @@ restarting the daemon:
 | --- | --- |
 | Microphone | `dictate config set microphone <id>` (`default` or `""` restores system default) |
 | Refresh microphones | `dictate mics` |
-| Mode | `dictate config set mode <value>` |
-| Speech model | `dictate config set model <value>` |
+| English mode | `dictate config set mode <value>` |
+| English speech model | `dictate config set model <value>` |
+| Persian mode | `dictate config set persian-mode whole` / `pauses` |
+| Persian speech model | `dictate config set persian-model persian-nano` / `buzz-persian` |
+| Persian shortcut | `dictate config set persian-shortcut Ctrl+Alt+Space` (or `off`) |
+| Load models when Dictate starts | `dictate config set load-at-start on` / `off` |
 | Inference threads | `dictate config set inference-threads <value>` |
 | Unload after idle | `dictate config set unload-after <value>` |
 | Shortcut / enable shortcut | `dictate config set shortcut Ctrl+Shift+Space` |
@@ -403,16 +443,21 @@ on its next start. The Settings window has a checkbox for this too
 | Type at pauses | `mode = "pauses"` | Parakeet, Fluid Mini, Fluid Pro, Whisper | types completed pause segments; Whisper's extra context decoding adds delay |
 | Live | `mode = "live"` | Nemotron, Moonshine | types while speaking; Nemotron commits text sooner in our test, Moonshine commits completed phrases with less memory |
 
-Choose the **speech model** first in Settings or the tray, then choose a
-supported dictation mode. All ten models are in the same model list; model
-names do not appear as dictation modes. Switching between compatible Whole
+For each language, choose the **dictation mode** first, then one of the
+models that supports it: in the tray's language submenu the models are listed
+under each mode, and in Settings the model list shows only the chosen mode's
+models. Each mode remembers the model you last used in it (`whole_model`,
+`pauses_model` and `live_model` for English, defaults Parakeet, Parakeet and
+Nemotron; `persian_whole_model` and `persian_pauses_model` for Persian,
+default Persian Nano). Switching between compatible Whole
 and Pauses modes reuses the loaded model. Switching engines loads on a
 background thread, downloading missing files first. Changes are refused
 while recording, transcribing, or loading another model.
 
-Selecting Nemotron or Moonshine switches to Live. Selecting Parakeet, either
-Fluid model, or Whisper from Live switches to Whole recording. Switching among
-these batch models preserves Whole or Pauses. A failed download, model load,
+`dictate config set mode <value>` also switches to that mode's remembered
+model. `dictate config set model nemotron` (or `moonshine`) switches to Live;
+setting a Whole/Pauses model from Live switches to Whole recording, and
+switching among these batch models preserves Whole or Pauses. A failed download, model load,
 or Nemotron speed check keeps the previous complete selection.
 
 Pauses mode finds pauses with the Silero voice detector, which
@@ -467,8 +512,8 @@ restarts.
 
 ## Speech model
 
-Pick one of nine speech models in Settings or the tray under **Speech
-model**. English models appear first, followed by a divider and Persian
+Pick one of nine speech models in Settings or under a mode's submenu in the
+tray. English models appear first, followed by a divider and Persian
 models. Each name includes its approximate download size in parentheses
 (not RAM usage); Moonshine's size includes its native runtime. Fluid Speech
 Pro is in the English group and also supports other European languages.
@@ -571,9 +616,14 @@ shortcut). They live in
 - Windows: `%APPDATA%\dictate\config\config.toml`
 
 Saved `mode` values describe behavior: `"whole"`, `"pauses"`, or `"live"`.
-Saved `model` values select the engine: `"standard"` (Parakeet; retained for
-compatibility), `"fluid"`, `"fluid-pro"`, `"whisper"`, `"persian-nano"`,
-`"buzz-english"`, `"buzz-persian"`, `"nemotron"`, or `"moonshine"`.
+Saved `model` values select the English engine: `"standard"` (Parakeet;
+retained for compatibility), `"fluid"`, `"fluid-pro"`, `"whisper"`,
+`"buzz-english"`, `"nemotron"`, or `"moonshine"`. The Persian shortcut has its
+own keys: `persian_mode` (`"whole"` or `"pauses"`), `persian_whole_model` and
+`persian_pauses_model` (`"persian-nano"` or `"buzz-persian"`), and
+`persian_hotkey` (a shortcut, or `"off"`). A settings file from before
+per-language shortcuts that used a Persian model is moved to the Persian
+profile once, with a backup, and English gets Parakeet.
 For example:
 
 ```toml
@@ -590,13 +640,17 @@ model = "moonshine"
 inference_threads = "auto"
 ```
 
-The speech model loads when the daemon starts and is freed after 20 idle
-minutes (about 700 MB for Parakeet), so dictate uses almost no memory while
-you are not dictating. Change this under **Free model memory** in the tray
-icon's menu or the Settings window, or set `unload_after` to `"never"`,
-`"5"`, `"20"`, `"30"` or `"60"` idle minutes (default `"20"`). The next
-dictation reloads the model in a few seconds; your speech is recorded
-meanwhile and typed once it has loaded.
+Each language's speech model loads when the daemon starts
+(`load_models_at_start = true`, the default; `false` loads each on its first
+use) and is freed after 20 idle minutes on its own clock (about 700 MB for
+Parakeet), so dictate uses almost no memory for a language you are not
+using. Change this under **Free model memory** in the tray icon's menu or the
+Settings window, or set `unload_after` to `"never"`, `"5"`, `"20"`, `"30"` or
+`"60"` idle minutes (default `"20"`). The next dictation in that language
+reloads its model in a few seconds; your speech is recorded meanwhile and
+typed once it has loaded. With `load_models_at_start = false`, a Live
+(Nemotron) model that loads on first use skips the startup speed check;
+Dictate says so when it happens.
 
 Nemotron uses `mode = "live"` and `model = "nemotron"`. Streaming selections
 also retain `batch_model` (standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, or buzz-persian), the last Whole/Pauses

@@ -15,17 +15,25 @@ use anyhow::Context;
 use winit::event_loop::EventLoopProxy;
 
 use super::{Command, UserEvent};
+use crate::config::Language;
 
-/// Parse one client line into a command.
-fn parse_command(line: &str) -> Option<Command> {
-    match line.trim() {
-        "toggle" => Some(Command::Toggle),
-        "start" => Some(Command::Start),
-        "stop" => Some(Command::Stop),
-        "cancel" => Some(Command::Cancel),
-        "status" => Some(Command::Status),
-        _ => None,
-    }
+/// Parse one client line into a command and the language it is for
+/// (`toggle persian`; English when no language is given).
+fn parse_command(line: &str) -> Option<(Command, Language)> {
+    let mut words = line.split_whitespace();
+    let cmd = match words.next()? {
+        "toggle" => Command::Toggle,
+        "start" => Command::Start,
+        "stop" => Command::Stop,
+        "cancel" => Command::Cancel,
+        "status" => Command::Status,
+        _ => return None,
+    };
+    let language = match words.next() {
+        None => Language::English,
+        Some(word) => Language::parse(word)?,
+    };
+    words.next().is_none().then_some((cmd, language))
 }
 
 /// True for the `settings` client line, which opens the Settings window
@@ -363,7 +371,7 @@ fn handle_connection_inner(
                 let text = line.trim();
                 format!("err unknown command \"{text}\"")
             }
-            Some(cmd) => forward_command(cmd, proxy),
+            Some((cmd, language)) => forward_command(cmd, language, proxy),
         }
     };
     let mut stream = stream;
@@ -381,9 +389,12 @@ fn reply_timeout(cmd: Command) -> Duration {
 }
 
 /// Send a command to the event loop and wait for its reply.
-fn forward_command(cmd: Command, proxy: &EventLoopProxy<UserEvent>) -> String {
+fn forward_command(cmd: Command, language: Language, proxy: &EventLoopProxy<UserEvent>) -> String {
     let (reply_tx, reply_rx) = mpsc::channel::<String>();
-    if proxy.send_event(UserEvent::Command(cmd, reply_tx)).is_err() {
+    if proxy
+        .send_event(UserEvent::Command(cmd, language, reply_tx))
+        .is_err()
+    {
         return "err daemon did not answer".to_string();
     }
     match reply_rx.recv_timeout(reply_timeout(cmd)) {
@@ -437,11 +448,19 @@ mod tests {
 
     #[test]
     fn commands_parse_and_reject() {
-        assert_eq!(parse_command("toggle\n"), Some(Command::Toggle));
-        assert_eq!(parse_command("start"), Some(Command::Start));
-        assert_eq!(parse_command("stop"), Some(Command::Stop));
-        assert_eq!(parse_command("cancel"), Some(Command::Cancel));
-        assert_eq!(parse_command("status"), Some(Command::Status));
+        let en = Language::English;
+        assert_eq!(parse_command("toggle\n"), Some((Command::Toggle, en)));
+        assert_eq!(parse_command("start"), Some((Command::Start, en)));
+        assert_eq!(parse_command("stop"), Some((Command::Stop, en)));
+        assert_eq!(parse_command("cancel"), Some((Command::Cancel, en)));
+        assert_eq!(parse_command("status"), Some((Command::Status, en)));
+        assert_eq!(
+            parse_command("toggle persian\n"),
+            Some((Command::Toggle, Language::Persian))
+        );
+        assert_eq!(parse_command("start english"), Some((Command::Start, en)));
+        assert_eq!(parse_command("toggle klingon"), None);
+        assert_eq!(parse_command("toggle persian extra"), None);
         assert_eq!(parse_command("bogus"), None);
         assert_eq!(parse_command(""), None);
     }

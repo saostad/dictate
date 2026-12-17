@@ -41,6 +41,8 @@ pub(crate) const APP_ID: &str = "dictate";
 #[derive(Debug, Default)]
 pub(crate) struct ShortcutCapture {
     pub recording: bool,
+    /// Whose shortcut the Record button is capturing.
+    pub language: crate::config::Language,
     pub error: Option<String>,
     pub held: Option<crate::hotkey::ModifierSet>,
 }
