@@ -29,6 +29,8 @@ impl Language {
             Self::Persian => "Persian",
         }
     }
+    /// Only the Unix control socket parses a language name.
+    #[cfg(unix)]
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "english" => Some(Self::English),
