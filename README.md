@@ -740,7 +740,7 @@ another test, so its times are upper bounds.
 | 40 of continuous reading, about 20 s (FLEURS) | 9.5% WER, 2.9 s | 23.8% WER, 7.4 s | 17.3% WER, 15.2 s |
 | Peak memory | 1.8 GB | 1.8 GB | 3.5 GB |
 
-Persian Nano is Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi) on
+[Persian Nano](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa) is Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi) on
 about 235 hours of openly licensed speech, released under Apache 2.0; `dictate
 download --persian-nano` fetches its ONNX export (INT8 encoder + greedy decoder,
 no word timestamps, so Pauses types each segment as decoded on its own). It skips
@@ -749,6 +749,11 @@ cuts its recordings at pauses found by the voice detector and decodes only
 pieces with speech. If the first Persian Nano is installed, the daemon keeps
 using it while it downloads the current version in the background, then switches
 between recordings and deletes the first one.
+
+Dictate uses the speech weights. The optional
+[Nano](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa#persian-singing-adapter)
+and [2B](https://huggingface.co/saostad/cohere-transcribe-2.0-fa#persian-singing-adapter)
+singing adapters are for transcribing isolated vocals in Python.
 
 Persian 2B was removed because Persian Nano beat it in every check above.
 Settings that still name it (`model = "persian"`) move to Persian Nano the same
