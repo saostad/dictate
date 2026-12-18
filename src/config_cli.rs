@@ -29,6 +29,11 @@ pub(crate) fn parse(key: &str, value: &str) -> Result<PageAction, crate::cli::Us
     if value.contains(['\n', '\r', '\0']) {
         return Err(bad());
     }
+    if key.starts_with("server.") {
+        let mut probe = crate::server_settings::ServerSettings::default();
+        probe.set(key, value).map_err(crate::cli::UsageError)?;
+        return Ok(SetServerSetting(key.to_owned(), value.to_owned()));
+    }
     let boolean = || match value {
         "on" | "true" => Ok(true),
         "off" | "false" => Ok(false),
@@ -161,6 +166,10 @@ pub(crate) fn edit(settings: &mut Settings, action: &PageAction) -> anyhow::Resu
         SetNotifications(value) => settings.notifications = *value,
         SetGpu(value) => settings.gpu = *value,
         SetAutostart(_) => {}
+        SetServerSetting(key, value) => settings
+            .server
+            .set(key, value)
+            .map_err(anyhow::Error::msg)?,
         _ => anyhow::bail!("Not a setting change"),
     }
     Ok(())
@@ -358,26 +367,18 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if args.get(1).is_some_and(|key| key.starts_with("server.")) {
-        let (mut settings, problem) = config::load();
+    if args.get(1).is_some_and(|key| key.starts_with("server.")) && args[0] != "set" {
+        let (settings, problem) = config::load();
         if let Some(problem) = problem {
             anyhow::bail!("{problem}");
         }
-        if args[0] == "set" {
+        println!(
+            "{}",
             settings
                 .server
-                .set(&args[1], &args[2])
-                .map_err(crate::cli::UsageError)?;
-            config::save(&settings)?;
-        } else {
-            println!(
-                "{}",
-                settings
-                    .server
-                    .value(&args[1])
-                    .map_err(anyhow::Error::msg)?
-            );
-        }
+                .value(&args[1])
+                .map_err(anyhow::Error::msg)?
+        );
         return Ok(());
     }
     if args.first().is_some_and(|arg| arg == "set") {
@@ -537,5 +538,16 @@ mod tests {
             Selection::from_settings(&settings).model,
             config::ModelChoice::Fluid
         );
+        let enable_server = parse("server.enabled", "true").unwrap();
+        assert_eq!(
+            enable_server,
+            PageAction::SetServerSetting("server.enabled".into(), "true".into())
+        );
+        edit(&mut settings, &enable_server).unwrap();
+        assert!(settings.server.enabled);
+        let listen = parse("server.listen", "0.0.0.0:7342").unwrap();
+        edit(&mut settings, &listen).unwrap();
+        assert_eq!(settings.server.listen, "0.0.0.0:7342");
+        assert!(parse("server.listen", "not-an-addr").is_err());
     }
 }

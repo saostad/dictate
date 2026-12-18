@@ -732,6 +732,173 @@ pub(crate) fn parse_flags(
     }
     Ok(())
 }
+pub(crate) struct HttpServerHandle {
+    pub(crate) generation: u64,
+    pub(crate) listen_addr: String,
+    pub(crate) auth_enabled: bool,
+    pub(crate) settings: crate::server_settings::ServerSettings,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HttpServerHandle {
+    pub(crate) fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn stop_and_join(mut self) {
+        self.signal_stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Default location for a generated HTTP bearer token file (next to config.toml).
+pub(crate) fn default_token_path() -> anyhow::Result<std::path::PathBuf> {
+    let config = crate::config::config_path()
+        .ok_or_else(|| anyhow::anyhow!("Could not find a config directory for this user"))?;
+    let parent = config
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine config directory"))?;
+    Ok(parent.join("http-token"))
+}
+
+/// Generate a 32-byte random hex bearer token and save it to `path` with
+/// owner-only permissions on Unix. The token value is never logged.
+pub(crate) fn generate_token_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use ring::rand::SecureRandom;
+    let rng = ring::rand::SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not generate random token bytes"))?;
+    let mut hex = String::with_capacity(65);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex.push('\n');
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            anyhow::anyhow!(
+                "Could not create token directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|err| anyhow::anyhow!("Could not write token file {}: {err}", path.display()))?;
+    file.write_all(hex.as_bytes())
+        .map_err(|err| anyhow::anyhow!("Could not write token file {}: {err}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
+            anyhow::anyhow!(
+                "Could not restrict permissions on {}: {err}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn log_server_start(
+    addr: &str,
+    auth_enabled: bool,
+    server: &crate::server_settings::ServerSettings,
+) {
+    eprintln!(
+        "HTTP listening={addr} auth={} concurrency={} queue={} handlers={} upload_bytes={} duration_secs={} read_timeout_secs={} body_bytes={} header_bytes={} idle_unload_secs={} accept_poll_ms={} retry_after_secs={}",
+        if auth_enabled { "token" } else { "none" },
+        server.max_concurrency,
+        server.max_queue,
+        server.max_handlers,
+        server.max_upload_bytes,
+        server.max_duration_secs,
+        server.read_timeout_secs,
+        server.max_body_bytes,
+        server.max_header_bytes,
+        server.idle_unload_secs,
+        server.accept_poll_ms,
+        server.retry_after_secs
+    );
+}
+
+/// Start the HTTP transcription server on a background thread owned by the
+/// desktop daemon. Binds the listening socket and validates the token file
+/// before returning so startup errors surface immediately.
+pub(crate) fn start_embedded(
+    generation: u64,
+    settings: Settings,
+    on_exit: impl FnOnce(u64, Result<(), String>) + Send + 'static,
+) -> Result<HttpServerHandle, String> {
+    settings.server.validate()?;
+    let tok = token(&settings.server.token_file)?;
+    let auth_enabled = tok.is_some();
+    let server = Server::http(&settings.server.listen)
+        .map_err(|e| format!("HTTP listen failed on {}: {e}", settings.server.listen))?;
+    let listen_addr = server.server_addr().to_string();
+    let server_settings = settings.server.clone();
+    log_server_start(&listen_addr, auth_enabled, &settings.server);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let loaded = Arc::new(Mutex::new(BTreeSet::new()));
+    let catalog = settings.clone();
+    let worker_loaded = loaded.clone();
+    let join = std::thread::Builder::new()
+        .name("dictate-http-server".into())
+        .spawn(move || {
+            let outcome = serve_http(
+                server,
+                settings,
+                tok,
+                thread_stop,
+                loaded,
+                move |health| {
+                    if health {
+                        let m = default_model(&catalog);
+                        json!(if installed(m) {
+                            Vec::<&str>::new()
+                        } else {
+                            vec![m.label]
+                        })
+                    } else {
+                        capabilities(&catalog)
+                    }
+                },
+                move |worker| {
+                    Box::new(Native {
+                        engine: None,
+                        id: None,
+                        loaded: worker_loaded.clone(),
+                        worker,
+                    })
+                },
+            );
+            on_exit(generation, outcome);
+        })
+        .map_err(|e| format!("Could not start HTTP server thread: {e}"))?;
+    Ok(HttpServerHandle {
+        generation,
+        listen_addr,
+        auth_enabled,
+        settings: server_settings,
+        stop,
+        join: Some(join),
+    })
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let (mut settings, problem) = crate::config::load();
     if let Some(problem) = problem {
@@ -751,21 +918,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
         .map_err(|e| format!("Signal handler failed: {e}"))?;
-    eprintln!(
-        "HTTP listening={} auth={} concurrency={} queue={} handlers={} upload_bytes={} duration_secs={} read_timeout_secs={} body_bytes={} header_bytes={} idle_unload_secs={} accept_poll_ms={} retry_after_secs={}",
-        server.server_addr(),
-        if token.is_some() { "token" } else { "none" },
-        settings.server.max_concurrency,
-        settings.server.max_queue,
-        settings.server.max_handlers,
-        settings.server.max_upload_bytes,
-        settings.server.max_duration_secs,
-        settings.server.read_timeout_secs,
-        settings.server.max_body_bytes,
-        settings.server.max_header_bytes,
-        settings.server.idle_unload_secs,
-        settings.server.accept_poll_ms,
-        settings.server.retry_after_secs
+    log_server_start(
+        &server.server_addr().to_string(),
+        token.is_some(),
+        &settings.server,
     );
     let loaded = Arc::new(Mutex::new(BTreeSet::new()));
     let catalog = settings.clone();
@@ -1514,5 +1670,53 @@ mod tests {
             .file,
             b"audio"
         );
+    }
+
+    #[test]
+    fn generate_token_file_creates_valid_restricted_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("http-token");
+        generate_token_file(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let trimmed = raw.trim();
+        assert_eq!(trimmed.len(), 64);
+        assert!(trimmed.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(token(path.to_str().unwrap()).unwrap().is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn embedded_server_starts_serves_health_and_stops_cleanly() {
+        let mut settings = Settings::default();
+        settings.server.listen = "127.0.0.1:0".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = start_embedded(42, settings, move |gen_id, res| {
+            let _ = tx.send((gen_id, res));
+        })
+        .unwrap();
+        let addr = handle.listen_addr.clone();
+        let mut stream = std::net::TcpStream::connect(&addr).unwrap();
+        stream
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.contains("200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(
+            response.contains("\"contract\":1"),
+            "unexpected body: {response}"
+        );
+        handle.stop_and_join();
+        let (gen_id, outcome) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(gen_id, 42);
+        assert!(outcome.is_ok(), "unexpected stop error: {outcome:?}");
     }
 }

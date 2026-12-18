@@ -309,6 +309,8 @@ pub(crate) enum UserEvent {
     SetShortcut(String, mpsc::Sender<String>),
     #[cfg(unix)]
     SetConfig(crate::settings_ui::page::PageAction, mpsc::Sender<String>),
+    /// The embedded HTTP server thread exited (clean stop or runtime error).
+    HttpServerStopped(u64, Result<(), String>),
 }
 
 /// Progress of a background model switch, shared between the loader thread and
@@ -754,12 +756,16 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         }
     }
     setup_hotkey(&event_loop, shortcuts, &mut app);
+    if app.settings.server.enabled {
+        app.start_http_server(true);
+    }
     delete_replaced_persian_models(app.persian_model_in_use());
     start_persian_nano_update(app.persian_model_in_use());
     spawn_idle_ticker(event_loop.create_proxy());
     let result = event_loop
         .run_app(&mut app)
         .context("The daemon event loop failed");
+    app.shutdown_http_server();
     #[cfg(target_os = "linux")]
     if let Some(portal) = app.wayland_portal.take() {
         portal.shutdown();
@@ -1264,6 +1270,13 @@ struct DaemonApp {
     /// Held so the registration stays alive; dropping it would unregister.
     /// Never read, hence the underscore.
     _hotkey_manager: Option<GlobalHotKeyManager>,
+    /// Embedded HTTP transcription server, when started from Settings/tray or
+    /// auto-started via `server.enabled`.
+    http_server: Option<crate::server::HttpServerHandle>,
+    http_server_generation: u64,
+    http_server_stopping: bool,
+    http_server_restart_after_stop: bool,
+    http_server_error: Option<String>,
 }
 
 impl DaemonApp {
@@ -1328,6 +1341,11 @@ impl DaemonApp {
             hyprland_install_after_ready: false,
             menu_proxy,
             _hotkey_manager: None,
+            http_server: None,
+            http_server_generation: 0,
+            http_server_stopping: false,
+            http_server_restart_after_stop: false,
+            http_server_error: None,
         }
     }
 
@@ -1649,9 +1667,132 @@ impl DaemonApp {
         }
     }
 
+    fn http_server_tray_state(&self) -> crate::tray::HttpServerTrayState<'_> {
+        crate::tray::HttpServerTrayState {
+            running_addr: self.http_server.as_ref().map(|h| h.listen_addr.as_str()),
+            stopping: self.http_server_stopping,
+        }
+    }
+
+    fn http_server_view(&self) -> crate::settings_ui::page::HttpServerView<'_> {
+        crate::settings_ui::page::HttpServerView {
+            running_addr: self.http_server.as_ref().map(|h| h.listen_addr.as_str()),
+            running_auth: self.http_server.as_ref().is_some_and(|h| h.auth_enabled),
+            stopping: self.http_server_stopping,
+            needs_restart: self
+                .http_server
+                .as_ref()
+                .is_some_and(|h| !h.settings.runtime_eq(&self.settings.server)),
+            error: self.http_server_error.as_deref(),
+        }
+    }
+
+    fn start_http_server(&mut self, notify_error: bool) {
+        if self.http_server.is_some() || self.http_server_stopping {
+            return;
+        }
+        self.http_server_error = None;
+        self.http_server_generation = self.http_server_generation.wrapping_add(1);
+        let generation = self.http_server_generation;
+        let proxy = self.menu_proxy.clone();
+        match crate::server::start_embedded(
+            generation,
+            self.settings.clone(),
+            move |server_gen, outcome| {
+                let _ = proxy.send_event(UserEvent::HttpServerStopped(server_gen, outcome));
+            },
+        ) {
+            Ok(handle) => {
+                dlog!(
+                    "HTTP server started on {} (auth: {})",
+                    handle.listen_addr,
+                    if handle.auth_enabled { "token" } else { "none" }
+                );
+                self.http_server = Some(handle);
+            }
+            Err(err) => {
+                dlog!("error: Could not start HTTP server: {err}");
+                self.http_server_error = Some(err.clone());
+                if notify_error {
+                    crate::notify::show(
+                        crate::notify::Kind::Error,
+                        "dictate: HTTP server failed to start",
+                        &err,
+                    );
+                }
+            }
+        }
+        self.sync_tray();
+    }
+
+    fn stop_http_server(&mut self, restart_after: bool) {
+        let Some(handle) = &self.http_server else {
+            if restart_after {
+                self.start_http_server(false);
+            }
+            return;
+        };
+        self.http_server_error = None;
+        self.http_server_stopping = true;
+        self.http_server_restart_after_stop = restart_after;
+        handle.signal_stop();
+        self.sync_tray();
+    }
+
+    fn shutdown_http_server(&mut self) {
+        self.http_server_stopping = false;
+        self.http_server_restart_after_stop = false;
+        if let Some(handle) = self.http_server.take() {
+            dlog!("Stopping HTTP server…");
+            handle.stop_and_join();
+        }
+    }
+
+    fn set_server_setting(&mut self, key: &str, value: &str) {
+        match self.settings.server.set(key, value) {
+            Ok(()) => {
+                self.http_server_error = None;
+                self.report_save_error(crate::config::save(&self.settings));
+                dlog!("settings: {key} = {value}");
+            }
+            Err(err) => {
+                dlog!("error: Invalid server setting {key}: {err}");
+                self.http_server_error = Some(err.clone());
+                self.settings_save_error = Some(err);
+            }
+        }
+    }
+
+    fn generate_http_token(&mut self) {
+        let path = if self.settings.server.token_file.is_empty() {
+            match crate::server::default_token_path() {
+                Ok(path) => path,
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    dlog!("error: Could not determine HTTP token path: {msg}");
+                    self.http_server_error = Some(msg.clone());
+                    self.settings_save_error = Some(msg);
+                    return;
+                }
+            }
+        } else {
+            PathBuf::from(&self.settings.server.token_file)
+        };
+        if let Err(err) = crate::server::generate_token_file(&path) {
+            let msg = format!("{err:#}");
+            dlog!("error: Could not generate HTTP token file: {msg}");
+            self.http_server_error = Some(msg.clone());
+            self.settings_save_error = Some(msg);
+            return;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        self.set_server_setting("server.token_file", &path_str);
+    }
+
     fn sync_tray(&self) {
-        if let Some(tray) = &self.tray
-            && let Err(err) = tray.sync_state(
+        if let Some(tray) = &self.tray {
+            tray.sync_http_server(self.http_server_tray_state());
+            if let Err(err) = tray.sync_state(
                 self.state,
                 &self.tray_choices(),
                 self.settings.inference_threads,
@@ -1662,9 +1803,9 @@ impl DaemonApp {
                 },
                 self.tray_busy(),
                 self.tray_mic().as_deref(),
-            )
-        {
-            dlog!("error: {err:#}");
+            ) {
+                dlog!("error: {err:#}");
+            }
         }
     }
 
@@ -1762,6 +1903,16 @@ impl DaemonApp {
             }
             Some(crate::tray::TrayAction::Cancel) => {
                 drop(self.handle_command(Command::Cancel));
+            }
+            Some(crate::tray::TrayAction::ToggleHttpServer) => {
+                if !self.http_server_stopping {
+                    if self.http_server.is_some() {
+                        self.stop_http_server(false);
+                    } else {
+                        self.start_http_server(true);
+                    }
+                    self.refresh_settings();
+                }
             }
             Some(crate::tray::TrayAction::Settings) => {
                 // Same event as `dictate settings` (unix socket), so the
@@ -2699,6 +2850,7 @@ impl DaemonApp {
             autostart_error: self.autostart_error.as_deref(),
             shortcut_error: self.last_shortcut_error.as_deref(),
             dictionary: &dictionary,
+            http_server: self.http_server_view(),
             version: env!("CARGO_PKG_VERSION"),
         };
         let mut actions = Vec::new();
@@ -2706,8 +2858,10 @@ impl DaemonApp {
         // page for the frame, so it is taken out and put back around `redraw`
         // (a failed frame drops the window, and the state with it).
         let mut capture = std::mem::take(&mut window.capture);
+        let mut server_form = std::mem::take(&mut window.server_form);
         let outcome = window.redraw(event_loop, |ui| {
-            actions = crate::settings_ui::page::show_page(ui, &view, &mut capture);
+            actions =
+                crate::settings_ui::page::show_page(ui, &view, &mut capture, &mut server_form);
         });
         match outcome {
             Ok(delay) => {
@@ -2723,6 +2877,7 @@ impl DaemonApp {
                     }
                 }
                 window.capture = capture;
+                window.server_form = server_form;
                 // egui-winit turns keys into clipboard events when it receives
                 // them, so the flag follows the recording state after every
                 // frame: keys pressed after the Record click arrive as plain
@@ -2830,10 +2985,14 @@ impl DaemonApp {
         let configure = matches!(action, ConfigureShortcut);
         let shortcut = matches!(action, SelectShortcut(..));
         let autostart = matches!(action, SetAutostart(_));
+        let server_start = matches!(action, StartHttpServer | RestartHttpServer);
         self.settings_save_error = None;
         self.apply_page_action_inner(action);
         self.refresh_settings();
         if let Some(error) = &self.settings_save_error {
+            anyhow::bail!("{error}");
+        }
+        if server_start && let Some(error) = &self.http_server_error {
             anyhow::bail!("{error}");
         }
         if shortcut {
@@ -2879,6 +3038,11 @@ impl DaemonApp {
             PageAction::SetGpu(on) => self.set_gpu(on),
             PageAction::SetLoadAtStart(on) => self.set_load_at_start(on),
             PageAction::SetAutostart(on) => self.apply_autostart(on),
+            PageAction::StartHttpServer => self.start_http_server(false),
+            PageAction::StopHttpServer => self.stop_http_server(false),
+            PageAction::RestartHttpServer => self.stop_http_server(true),
+            PageAction::GenerateHttpToken => self.generate_http_token(),
+            PageAction::SetServerSetting(key, value) => self.set_server_setting(&key, &value),
             PageAction::OpenLog => self.open_daemon_log(),
             PageAction::OpenReleases => self.open_releases(),
             PageAction::EditDictionary => self.edit_dictionary(),
@@ -3258,6 +3422,7 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                 self.settings.inference_threads,
                 self.settings.unload_after,
                 self.tray_mic().as_deref(),
+                self.http_server_tray_state(),
                 self.menu_proxy.clone(),
             ) {
                 Ok(tray) => {
@@ -3427,6 +3592,39 @@ impl ApplicationHandler<UserEvent> for DaemonApp {
                     });
                 let _ = reply.send(message);
                 self.refresh_settings();
+            }
+            UserEvent::HttpServerStopped(generation, outcome) => {
+                if self
+                    .http_server
+                    .as_ref()
+                    .is_some_and(|handle| handle.generation == generation)
+                {
+                    if let Some(handle) = self.http_server.take() {
+                        handle.stop_and_join();
+                    }
+                    let restart = self.http_server_restart_after_stop;
+                    self.http_server_stopping = false;
+                    self.http_server_restart_after_stop = false;
+                    match outcome {
+                        Ok(()) => {
+                            dlog!("HTTP server stopped");
+                            if restart {
+                                self.start_http_server(true);
+                            }
+                        }
+                        Err(err) => {
+                            dlog!("error: HTTP server stopped with error: {err}");
+                            self.http_server_error = Some(err.clone());
+                            crate::notify::show(
+                                crate::notify::Kind::Error,
+                                "dictate: HTTP server stopped",
+                                &err,
+                            );
+                        }
+                    }
+                    self.sync_tray();
+                    self.refresh_settings();
+                }
             }
         }
     }

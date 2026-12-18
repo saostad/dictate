@@ -949,8 +949,14 @@ server.max_upload_bytes 52428800` or override for one run with
 `--max-upload-bytes 52428800`. `dictate serve --help` lists flags; `dictate config
 list` lists values. Dotted keys are stored in Dictate's small TOML config format.
 
+You can also start, stop, and configure the HTTP server directly from the
+desktop app's **Settings → HTTP server** section (or start/stop it from the
+tray menu). Set `server.enabled` (`true`) to start the HTTP server automatically
+whenever the desktop app launches.
+
 | Setting / flag (underscores become hyphens) | Default |
 |---|---|
+| `enabled` (desktop app auto-start) | `false` |
 | `listen` | `127.0.0.1:7342` |
 | `token_file` | empty (auth disabled) |
 | `max_concurrency` / `max_queue` / `max_handlers` | 1 / 4 / 16 |

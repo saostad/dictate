@@ -119,9 +119,24 @@ pub(crate) enum PageAction {
     SetGpu(bool),
     SetLoadAtStart(bool),
     SetAutostart(bool),
+    StartHttpServer,
+    StopHttpServer,
+    RestartHttpServer,
+    GenerateHttpToken,
+    SetServerSetting(String, String),
     OpenLog,
     OpenReleases,
     EditDictionary,
+}
+
+/// Live HTTP server status rendered by the Settings page.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HttpServerView<'a> {
+    pub running_addr: Option<&'a str>,
+    pub running_auth: bool,
+    pub stopping: bool,
+    pub needs_restart: bool,
+    pub error: Option<&'a str>,
 }
 
 /// Everything the page renders, borrowed from daemon state.
@@ -153,7 +168,24 @@ pub(crate) struct PageView<'a> {
     pub shortcut_busy: bool,
     /// Rule count and any problem with `dictionary.txt`.
     pub dictionary: &'a crate::dictionary::Status,
+    pub http_server: HttpServerView<'a>,
     pub version: &'static str,
+}
+
+/// Single-line HTTP server status shown next to the Start/Stop control.
+pub(crate) fn http_server_status_line(server: HttpServerView<'_>) -> String {
+    if server.stopping {
+        "Stopping…".to_string()
+    } else if let Some(addr) = server.running_addr {
+        let auth = if server.running_auth {
+            "token auth"
+        } else {
+            "no auth"
+        };
+        format!("Running on {addr} · {auth}")
+    } else {
+        "Stopped".to_string()
+    }
 }
 
 /// `Recording from: <name>`: the device the last recording actually used, or
@@ -494,6 +526,7 @@ pub(crate) fn show_page(
     ui: &mut egui::Ui,
     view: &PageView,
     capture: &mut crate::settings_ui::ShortcutCapture,
+    server_form: &mut crate::settings_ui::ServerForm,
 ) -> Vec<PageAction> {
     ui.style_mut().text_styles.insert(
         egui::TextStyle::Small,
@@ -520,6 +553,8 @@ pub(crate) fn show_page(
                 }
                 section_gap(ui);
                 models_section(ui, view, &mut actions);
+                section_gap(ui);
+                http_server_section(ui, view, &mut actions, server_form);
                 section_gap(ui);
                 general_section(ui, view, &mut actions);
                 section_gap(ui);
@@ -1252,6 +1287,189 @@ fn wayland_shortcut_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Ve
     ui.hyperlink_to("Manual setup", crate::tray::README_USE_IT_URL);
 }
 
+fn apply_server_draft(
+    current: &crate::server_settings::ServerSettings,
+    key: &str,
+    raw: &str,
+    trim: bool,
+    validation_error: &mut Option<String>,
+    actions: &mut Vec<PageAction>,
+) {
+    let value = if trim { raw.trim() } else { raw };
+    let mut probe = current.clone();
+    match probe.set(key, value) {
+        Ok(()) => {
+            *validation_error = None;
+            if current.value(key).ok().as_deref() != Some(value) {
+                actions.push(PageAction::SetServerSetting(
+                    key.to_string(),
+                    value.to_string(),
+                ));
+            }
+        }
+        Err(err) => {
+            *validation_error = Some(err);
+        }
+    }
+}
+
+fn http_server_section(
+    ui: &mut egui::Ui,
+    view: &PageView,
+    actions: &mut Vec<PageAction>,
+    form: &mut crate::settings_ui::ServerForm,
+) {
+    form.sync_from(&view.settings.server);
+    heading(ui, "HTTP server");
+    let server = view.http_server;
+    ui.horizontal(|ui| {
+        ui.label(http_server_status_line(server));
+        if server.stopping {
+            ui.add_enabled(false, egui::Button::new("Stopping…"));
+        } else if server.running_addr.is_some() {
+            if ui.button("Stop").clicked() {
+                actions.push(PageAction::StopHttpServer);
+            }
+            if server.needs_restart && ui.button("Restart").clicked() {
+                actions.push(PageAction::RestartHttpServer);
+            }
+        } else if ui.button("Start").clicked() {
+            actions.push(PageAction::StartHttpServer);
+        }
+    });
+    if server.running_addr.is_some() && server.needs_restart && !server.stopping {
+        explain(ui, "Restart to apply updated settings.");
+    }
+    let mut enabled = view.settings.server.enabled;
+    if ui
+        .checkbox(&mut enabled, "Start when Dictate starts")
+        .changed()
+    {
+        actions.push(PageAction::SetServerSetting(
+            "server.enabled".to_string(),
+            enabled.to_string(),
+        ));
+    }
+    inline_error(ui, server.error);
+    ui.horizontal(|ui| {
+        ui.label("Listen");
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut form.listen)
+                .desired_width(150.0)
+                .hint_text("127.0.0.1:7342"),
+        );
+        if response.changed() {
+            apply_server_draft(
+                &view.settings.server,
+                "server.listen",
+                &form.listen,
+                true,
+                &mut form.validation_error,
+                actions,
+            );
+        }
+        if ui
+            .selectable_label(view.settings.server.listen == "127.0.0.1:7342", "Local")
+            .clicked()
+        {
+            form.validation_error = None;
+            actions.push(PageAction::SetServerSetting(
+                "server.listen".to_string(),
+                "127.0.0.1:7342".to_string(),
+            ));
+        }
+        if ui
+            .selectable_label(view.settings.server.listen == "0.0.0.0:7342", "Network")
+            .clicked()
+        {
+            form.validation_error = None;
+            actions.push(PageAction::SetServerSetting(
+                "server.listen".to_string(),
+                "0.0.0.0:7342".to_string(),
+            ));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Token file");
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut form.token_file)
+                .desired_width(180.0)
+                .hint_text("None (no auth)"),
+        );
+        if response.changed() {
+            apply_server_draft(
+                &view.settings.server,
+                "server.token_file",
+                &form.token_file,
+                false,
+                &mut form.validation_error,
+                actions,
+            );
+        }
+        if ui.button("Generate").clicked() {
+            form.validation_error = None;
+            actions.push(PageAction::GenerateHttpToken);
+        }
+        if !view.settings.server.token_file.is_empty() && ui.button("Clear").clicked() {
+            form.validation_error = None;
+            actions.push(PageAction::SetServerSetting(
+                "server.token_file".to_string(),
+                String::new(),
+            ));
+        }
+    });
+    egui::CollapsingHeader::new("Limits")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::Grid::new("http_server_limits")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    let fields: [(&str, &str, &mut String); 5] = [
+                        (
+                            "Concurrency",
+                            "server.max_concurrency",
+                            &mut form.max_concurrency,
+                        ),
+                        ("Queue", "server.max_queue", &mut form.max_queue),
+                        (
+                            "Max upload (bytes)",
+                            "server.max_upload_bytes",
+                            &mut form.max_upload_bytes,
+                        ),
+                        (
+                            "Max duration (s)",
+                            "server.max_duration_secs",
+                            &mut form.max_duration_secs,
+                        ),
+                        (
+                            "Idle unload (s)",
+                            "server.idle_unload_secs",
+                            &mut form.idle_unload_secs,
+                        ),
+                    ];
+                    for (label, key, draft) in fields {
+                        ui.label(label);
+                        if ui
+                            .add(egui::TextEdit::singleline(draft).desired_width(120.0))
+                            .changed()
+                        {
+                            apply_server_draft(
+                                &view.settings.server,
+                                key,
+                                draft,
+                                true,
+                                &mut form.validation_error,
+                                actions,
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    inline_error(ui, form.validation_error.as_deref());
+}
+
 fn general_section(ui: &mut egui::Ui, view: &PageView, actions: &mut Vec<PageAction>) {
     heading(ui, "General");
     let mut autostart = view.autostart_on.unwrap_or(false);
@@ -1348,6 +1566,7 @@ mod tests {
             shortcut_status: None,
             shortcut_busy: false,
             dictionary: &Default::default(),
+            http_server: HttpServerView::default(),
             version: "test",
         };
         for (label, expected) in [
@@ -1450,6 +1669,7 @@ mod tests {
             shortcut_status: None,
             shortcut_busy: false,
             dictionary,
+            http_server: HttpServerView::default(),
             version: "test",
         }
     }
@@ -2068,6 +2288,118 @@ mod tests {
         assert_eq!(
             RELEASES_URL,
             "https://github.com/saostad/dictate/releases/latest"
+        );
+    }
+
+    #[test]
+    fn http_server_section_emits_start_stop_restart_and_config_actions() {
+        assert_eq!(
+            http_server_status_line(HttpServerView::default()),
+            "Stopped"
+        );
+        assert_eq!(
+            http_server_status_line(HttpServerView {
+                running_addr: Some("0.0.0.0:7342"),
+                running_auth: true,
+                stopping: false,
+                needs_restart: false,
+                error: None,
+            }),
+            "Running on 0.0.0.0:7342 · token auth"
+        );
+        assert_eq!(
+            http_server_status_line(HttpServerView {
+                running_addr: Some("127.0.0.1:7342"),
+                running_auth: false,
+                stopping: true,
+                needs_restart: false,
+                error: None,
+            }),
+            "Stopping…"
+        );
+
+        let click_label = |view: &PageView, label: &str| -> Vec<PageAction> {
+            let ctx = egui::Context::default();
+            let mut form = crate::settings_ui::ServerForm::default();
+            let mut actions = Vec::new();
+            let mut draw = |ui: &mut egui::Ui| {
+                http_server_section(ui, view, &mut actions, &mut form);
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+            output.textures_delta.clear();
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.text() == label
+                    {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("label {label:?} rendered"));
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, &mut draw);
+                output.textures_delta.clear();
+            }
+            actions
+        };
+
+        let settings = Settings::default();
+        let dictionary = Default::default();
+        let stopped_view = idle_view(&settings, &dictionary);
+        assert_eq!(
+            click_label(&stopped_view, "Start"),
+            vec![PageAction::StartHttpServer]
+        );
+        assert_eq!(
+            click_label(&stopped_view, "Start when Dictate starts"),
+            vec![PageAction::SetServerSetting(
+                "server.enabled".into(),
+                "true".into()
+            )]
+        );
+        assert_eq!(
+            click_label(&stopped_view, "Network"),
+            vec![PageAction::SetServerSetting(
+                "server.listen".into(),
+                "0.0.0.0:7342".into()
+            )]
+        );
+        assert_eq!(
+            click_label(&stopped_view, "Generate"),
+            vec![PageAction::GenerateHttpToken]
+        );
+
+        let mut running_view = idle_view(&settings, &dictionary);
+        running_view.http_server = HttpServerView {
+            running_addr: Some("127.0.0.1:7342"),
+            running_auth: false,
+            stopping: false,
+            needs_restart: true,
+            error: None,
+        };
+        assert_eq!(
+            click_label(&running_view, "Stop"),
+            vec![PageAction::StopHttpServer]
+        );
+        assert_eq!(
+            click_label(&running_view, "Restart"),
+            vec![PageAction::RestartHttpServer]
         );
     }
 }

@@ -1,6 +1,7 @@
 //! Persisted HTTP service limits. CLI flags override these for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerSettings {
+    pub enabled: bool,
     pub listen: String,
     pub token_file: String,
     pub max_concurrency: usize,
@@ -21,6 +22,7 @@ pub(crate) struct ServerSettings {
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
+            enabled: false,
             listen: "127.0.0.1:7342".into(),
             token_file: String::new(),
             max_concurrency: 1,
@@ -42,6 +44,7 @@ impl Default for ServerSettings {
 }
 impl ServerSettings {
     pub(crate) const KEYS: &[&str] = &[
+        "server.enabled",
         "server.listen",
         "server.token_file",
         "server.max_concurrency",
@@ -62,6 +65,13 @@ impl ServerSettings {
     pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         let mut next = self.clone();
         match key.trim_start_matches("server.") {
+            "enabled" => {
+                next.enabled = match value {
+                    "true" | "on" => true,
+                    "false" | "off" => false,
+                    _ => return Err("Expected true or false".into()),
+                };
+            }
             "listen" => next.listen = value.to_owned(),
             "token_file" => next.token_file = value.to_owned(),
             "max_concurrency" => {
@@ -201,8 +211,19 @@ impl ServerSettings {
         }
         Ok(())
     }
+
+    /// True when the settings that affect a running HTTP server match
+    /// (everything except `enabled`, which only controls daemon startup).
+    pub(crate) fn runtime_eq(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.enabled = false;
+        b.enabled = false;
+        a == b
+    }
     pub(crate) fn value(&self, key: &str) -> Result<String, String> {
         Ok(match key.trim_start_matches("server.") {
+            "enabled" => self.enabled.to_string(),
             "listen" => self.listen.to_string(),
             "token_file" => self.token_file.to_string(),
             "max_concurrency" => self.max_concurrency.to_string(),
@@ -258,5 +279,23 @@ mod tests {
             crate::config::parse(&std::fs::read_to_string(path).unwrap()).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn enabled_flag_and_runtime_eq_work() {
+        let mut a = ServerSettings::default();
+        assert!(!a.enabled);
+        a.set("server.enabled", "on").unwrap();
+        assert!(a.enabled);
+        assert_eq!(a.value("server.enabled").unwrap(), "true");
+        a.set("enabled", "off").unwrap();
+        assert!(!a.enabled);
+        assert!(a.set("server.enabled", "maybe").is_err());
+
+        let mut b = a.clone();
+        b.enabled = true;
+        assert!(a.runtime_eq(&b));
+        b.set("server.listen", "0.0.0.0:7342").unwrap();
+        assert!(!a.runtime_eq(&b));
     }
 }

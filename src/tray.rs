@@ -255,12 +255,31 @@ fn on_off(on: bool) -> &'static str {
 pub(crate) enum TrayAction {
     Toggle,
     Cancel,
+    ToggleHttpServer,
     Settings,
     Quit,
     /// A mode together with one of its compatible models.
     Select(Selection),
     SelectInferenceThreads(InferenceThreads),
     SelectUnloadAfter(UnloadAfter),
+}
+
+/// Live HTTP server state reflected in the tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HttpServerTrayState<'a> {
+    pub running_addr: Option<&'a str>,
+    pub stopping: bool,
+}
+
+/// Label for the tray menu's HTTP server start/stop item.
+pub(crate) fn http_server_menu_text(state: HttpServerTrayState<'_>) -> String {
+    if state.stopping {
+        "Stopping HTTP server…".to_string()
+    } else if let Some(addr) = state.running_addr {
+        format!("Stop HTTP server ({addr})")
+    } else {
+        "Start HTTP server".to_string()
+    }
 }
 
 /// Stable menu id of one mode + model choice.
@@ -378,6 +397,7 @@ pub(crate) struct Tray {
     status: MenuItem,
     toggle: MenuItem,
     cancel: MenuItem,
+    http_server: MenuItem,
     settings: MenuItem,
     quit: MenuItem,
     language_menus: Vec<(Language, Submenu)>,
@@ -395,6 +415,7 @@ pub(crate) fn build_tray(
     threads: InferenceThreads,
     unload_after: UnloadAfter,
     mic: Option<&str>,
+    http_server_state: HttpServerTrayState<'_>,
     proxy: winit::event_loop::EventLoopProxy<crate::daemon::UserEvent>,
 ) -> anyhow::Result<Tray> {
     let menu = Menu::new();
@@ -409,6 +430,12 @@ pub(crate) fn build_tray(
         "dictate-cancel",
         "Cancel recording",
         state == State::Recording,
+        None,
+    );
+    let http_server = MenuItem::with_id(
+        "dictate-http-server",
+        http_server_menu_text(http_server_state),
+        !http_server_state.stopping,
         None,
     );
     let settings = MenuItem::with_id("dictate-settings", "Settings…", true, None);
@@ -496,6 +523,8 @@ pub(crate) fn build_tray(
         .context("Could not build the tray menu")?;
     menu.append(&PredefinedMenuItem::separator())
         .context("Could not build the tray menu")?;
+    menu.append(&http_server)
+        .context("Could not build the tray menu")?;
     menu.append(&settings)
         .context("Could not build the tray menu")?;
     menu.append(&PredefinedMenuItem::separator())
@@ -533,6 +562,7 @@ pub(crate) fn build_tray(
         status,
         toggle,
         cancel,
+        http_server,
         settings,
         quit,
         language_menus,
@@ -632,6 +662,13 @@ impl Tray {
         Ok(())
     }
 
+    /// Update the tray menu's HTTP server start/stop item.
+    pub(crate) fn sync_http_server(&self, http_server: HttpServerTrayState<'_>) {
+        self.http_server
+            .set_text(http_server_menu_text(http_server));
+        self.http_server.set_enabled(!http_server.stopping);
+    }
+
     /// Map a menu click to its action, if it came from this menu.
     pub(crate) fn match_event(&self, id: &MenuId) -> Option<TrayAction> {
         if *id == *self.toggle.id() {
@@ -639,6 +676,9 @@ impl Tray {
         }
         if *id == *self.cancel.id() {
             return Some(TrayAction::Cancel);
+        }
+        if *id == *self.http_server.id() {
+            return Some(TrayAction::ToggleHttpServer);
         }
         if *id == *self.settings.id() {
             return Some(TrayAction::Settings);
@@ -1021,5 +1061,27 @@ mod tests {
             assert_eq!(program, "xdg-open");
             assert_eq!(args, vec!["/tmp/settings.toml"]);
         }
+    }
+
+    #[test]
+    fn http_server_menu_text_reflects_state() {
+        assert_eq!(
+            http_server_menu_text(HttpServerTrayState::default()),
+            "Start HTTP server"
+        );
+        assert_eq!(
+            http_server_menu_text(HttpServerTrayState {
+                running_addr: Some("0.0.0.0:7342"),
+                stopping: false,
+            }),
+            "Stop HTTP server (0.0.0.0:7342)"
+        );
+        assert_eq!(
+            http_server_menu_text(HttpServerTrayState {
+                running_addr: Some("0.0.0.0:7342"),
+                stopping: true,
+            }),
+            "Stopping HTTP server…"
+        );
     }
 }

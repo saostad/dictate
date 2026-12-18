@@ -47,6 +47,39 @@ pub(crate) struct ShortcutCapture {
     pub held: Option<crate::hotkey::ModifierSet>,
 }
 
+/// Editable HTTP server configuration drafts for the Settings window.
+/// Lives with the window so partially-typed values stay intact across frames
+/// until valid, while external changes sync in automatically.
+#[derive(Debug, Default)]
+pub(crate) struct ServerForm {
+    pub listen: String,
+    pub token_file: String,
+    pub max_concurrency: String,
+    pub max_queue: String,
+    pub max_upload_bytes: String,
+    pub max_duration_secs: String,
+    pub idle_unload_secs: String,
+    pub synced: Option<crate::server_settings::ServerSettings>,
+    pub validation_error: Option<String>,
+}
+
+impl ServerForm {
+    pub(crate) fn sync_from(&mut self, settings: &crate::server_settings::ServerSettings) {
+        if self.synced.as_ref() == Some(settings) {
+            return;
+        }
+        self.listen = settings.listen.clone();
+        self.token_file = settings.token_file.clone();
+        self.max_concurrency = settings.max_concurrency.to_string();
+        self.max_queue = settings.max_queue.to_string();
+        self.max_upload_bytes = settings.max_upload_bytes.to_string();
+        self.max_duration_secs = settings.max_duration_secs.to_string();
+        self.idle_unload_secs = settings.idle_unload_secs.to_string();
+        self.synced = Some(settings.clone());
+        self.validation_error = None;
+    }
+}
+
 /// The open Settings window: winit window, glutin GL context and surface, and
 /// egui state. Everything lives on the event-loop thread and is dropped on
 /// close. [`Drop`] frees the GL objects while the context is still current.
@@ -65,6 +98,7 @@ pub(crate) struct SettingsWindow {
     painter: egui_glow::Painter,
     viewport_info: egui::ViewportInfo,
     pub(crate) capture: ShortcutCapture,
+    pub(crate) server_form: ServerForm,
 }
 
 impl SettingsWindow {
@@ -204,6 +238,7 @@ impl SettingsWindow {
             painter,
             viewport_info: egui::ViewportInfo::default(),
             capture: ShortcutCapture::default(),
+            server_form: ServerForm::default(),
         })
     }
 
