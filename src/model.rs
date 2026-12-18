@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 
-const HF_REVISION: &str = "0bbb45a3365852604aef28b538a8f066f4ccaa85";
+const HF_REVISION: &str = "adf8a747f5575a5305f17542fba5c695b2adea18";
 const HF_BASE_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve";
 const MODEL_FILES: &[&str] = &[
     "encoder-model.int8.onnx",
