@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, FromSample, I24, Sample, SampleFormat, SizedSample, SupportedBufferSize, U24,
+    BufferSize, ErrorKind, FromSample, I24, Sample, SampleFormat, SizedSample, SupportedBufferSize,
+    U24,
 };
 
 /// 16 kHz mono samples below this count are too short to transcribe (0.3 s).
@@ -239,10 +240,32 @@ pub(crate) fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+/// What the stream reported while recording. Only the first text of each is kept.
+#[derive(Default)]
+struct StreamHealth {
+    /// The stream is broken: the recording is discarded.
+    error: Mutex<Option<String>>,
+    /// The stream kept running, but some audio may be missing.
+    glitch: Mutex<Option<String>>,
+}
+
+impl StreamHealth {
+    /// Sort a stream report. cpal keeps the stream running after a glitch (macOS
+    /// reports one when the CPU is briefly busy, such as while a speech model
+    /// loads) and after moving to a new default device.
+    fn report(&self, err: &cpal::Error) {
+        let slot = match err.kind() {
+            ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => &self.glitch,
+            _ => &self.error,
+        };
+        store_first(slot, err.to_string());
+    }
+}
+
 pub(crate) struct Recorder {
     stream: cpal::Stream,
     samples: Arc<Mutex<Vec<f32>>>,
-    stream_error: Arc<Mutex<Option<String>>>,
+    health: Arc<StreamHealth>,
     /// Input data callbacks delivered (for the stop drain).
     callbacks: Arc<AtomicU64>,
     sample_rate: u32,
@@ -423,40 +446,40 @@ fn open_recorder(resolved: &ResolvedMic, steps: &mut Vec<StartStep>) -> anyhow::
     let channels = usize::from(config.channels);
     let sample_rate = config.sample_rate;
     let samples = Arc::new(Mutex::new(Vec::with_capacity((sample_rate as usize) * 60)));
-    let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let health = Arc::new(StreamHealth::default());
     let callbacks = Arc::new(AtomicU64::new(0));
     let stream = match format {
-            SampleFormat::I8 => build_stream::<i8>(device, config, channels, &samples, &stream_error, &callbacks),
+            SampleFormat::I8 => build_stream::<i8>(device, config, channels, &samples, &health, &callbacks),
             SampleFormat::I16 => {
-                build_stream::<i16>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<i16>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::I24 => {
-                build_stream::<I24>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<I24>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::I32 => {
-                build_stream::<i32>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<i32>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::I64 => {
-                build_stream::<i64>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<i64>(device, config, channels, &samples, &health, &callbacks)
             }
-            SampleFormat::U8 => build_stream::<u8>(device, config, channels, &samples, &stream_error, &callbacks),
+            SampleFormat::U8 => build_stream::<u8>(device, config, channels, &samples, &health, &callbacks),
             SampleFormat::U16 => {
-                build_stream::<u16>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<u16>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::U24 => {
-                build_stream::<U24>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<U24>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::U32 => {
-                build_stream::<u32>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<u32>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::U64 => {
-                build_stream::<u64>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<u64>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::F32 => {
-                build_stream::<f32>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<f32>(device, config, channels, &samples, &health, &callbacks)
             }
             SampleFormat::F64 => {
-                build_stream::<f64>(device, config, channels, &samples, &stream_error, &callbacks)
+                build_stream::<f64>(device, config, channels, &samples, &health, &callbacks)
             }
             format => {
                 anyhow::bail!(
@@ -475,7 +498,7 @@ fn open_recorder(resolved: &ResolvedMic, steps: &mut Vec<StartStep>) -> anyhow::
     Ok(Recorder {
         stream,
         samples,
-        stream_error,
+        health,
         callbacks,
         sample_rate,
         mic_name: resolved.mic_name.clone(),
@@ -620,9 +643,24 @@ impl Recorder {
         self.samples.clone()
     }
 
-    /// First stream error text, if any. Never panics on a poisoned mutex.
+    /// First error that broke the stream, if any. Never panics on a poisoned mutex.
     pub(crate) fn stream_error(&self) -> Option<String> {
-        stream_error_text(&self.stream_error)
+        first_text(&self.health.error)
+    }
+
+    /// Log + notify when the finished recording may miss some audio.
+    pub(crate) fn warn_about_glitch(&self) {
+        let Some(text) = first_text(&self.health.glitch) else {
+            return;
+        };
+        mlog(&format!(
+            "warning: fallback: true; the microphone stream reported a glitch ({text}); keeping the recording"
+        ));
+        crate::notify::show(
+            crate::notify::Kind::Info,
+            "dictate: microphone glitch",
+            "A moment of audio may be missing. Check the typed text.",
+        );
     }
 
     /// Drain the mono device-rate samples captured since the last call.
@@ -656,10 +694,11 @@ impl Recorder {
         // dropped, so no sample is lost.
         self.drain();
         let mut mono = self.take_new();
-        drop(self.stream);
-        if let Some(text) = stream_error_text(&self.stream_error) {
+        if let Some(text) = self.stream_error() {
             anyhow::bail!("Microphone stream error: {text}");
         }
+        self.warn_about_glitch();
+        drop(self.stream);
         mono.extend(take_buffer(&self.samples));
         if mono.is_empty() || self.sample_rate == crate::audio::TARGET_SAMPLE_RATE {
             return Ok(mono);
@@ -678,7 +717,7 @@ fn build_stream<T>(
     config: &cpal::StreamConfig,
     channels: usize,
     samples: &Arc<Mutex<Vec<f32>>>,
-    stream_error: &Arc<Mutex<Option<String>>>,
+    health: &Arc<StreamHealth>,
     callbacks: &Arc<AtomicU64>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -686,15 +725,21 @@ where
     f32: FromSample<T>,
 {
     let data_samples = samples.clone();
-    let data_errors = stream_error.clone();
+    let data_health = health.clone();
     let data_callbacks = callbacks.clone();
-    let callback_errors = stream_error.clone();
+    let callback_health = health.clone();
     device.build_input_stream(
         *config,
         move |data: &[T], _: &_| {
-            push_samples(data, channels, &data_samples, &data_errors, &data_callbacks)
+            push_samples(
+                data,
+                channels,
+                &data_samples,
+                &data_health.error,
+                &data_callbacks,
+            )
         },
-        move |err| store_stream_error(&callback_errors, err.to_string()),
+        move |err| callback_health.report(&err),
         None,
     )
 }
@@ -718,7 +763,7 @@ fn push_samples<T>(
     let mono = downmix_samples(data, channels);
     match samples.lock() {
         Ok(mut buffer) => buffer.extend_from_slice(&mono),
-        Err(_) => store_stream_error(
+        Err(_) => store_first(
             stream_error,
             "microphone sample buffer lock was poisoned".to_string(),
         ),
@@ -741,8 +786,8 @@ where
     mono
 }
 
-/// Record the first stream error. Never panics, even on a poisoned mutex.
-fn store_stream_error(slot: &Mutex<Option<String>>, text: String) {
+/// Keep the first text stored in `slot`. Never panics, even on a poisoned mutex.
+fn store_first(slot: &Mutex<Option<String>>, text: String) {
     let mut guard = match slot.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -752,7 +797,7 @@ fn store_stream_error(slot: &Mutex<Option<String>>, text: String) {
     }
 }
 
-fn stream_error_text(slot: &Mutex<Option<String>>) -> Option<String> {
+fn first_text(slot: &Mutex<Option<String>>) -> Option<String> {
     match slot.lock() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
@@ -791,6 +836,23 @@ mod tests {
             [-1.0, 1.0 - 1.0 / 32768.0]
         );
         assert!(downmix_samples::<f32>(&[0.5], 0).is_empty());
+    }
+
+    #[test]
+    fn only_errors_that_break_the_stream_discard_the_recording() {
+        let health = StreamHealth::default();
+        health.report(&ErrorKind::Xrun.into());
+        health.report(&ErrorKind::DeviceChanged.into());
+        assert_eq!(first_text(&health.error), None);
+        assert_eq!(
+            first_text(&health.glitch),
+            Some(ErrorKind::Xrun.to_string())
+        );
+        health.report(&ErrorKind::DeviceNotAvailable.into());
+        assert_eq!(
+            first_text(&health.error),
+            Some(ErrorKind::DeviceNotAvailable.to_string())
+        );
     }
 
     #[test]

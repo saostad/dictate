@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 
 use anyhow::Context;
 use parakeet_rs::ort::environment::Environment;
+use parakeet_rs::ort::session::Session;
+use parakeet_rs::ort::session::builder::{AutoDevicePolicy, SessionBuilder};
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 
 use crate::config::SpeechModel;
@@ -43,6 +45,17 @@ pub(crate) fn shared_environment() -> anyhow::Result<Environment> {
         }
     }
     Ok(env)
+}
+
+/// A session builder that runs on the CPU. `ort` starts every builder with a
+/// "most efficient device" policy, which on macOS hands parts of the graph to
+/// CoreML. CoreML rejects the empty caches the Persian decoders start from, so
+/// every recording failed there.
+pub(crate) fn cpu_session_builder(env: &Environment) -> anyhow::Result<SessionBuilder> {
+    Session::builder(env)
+        .context("Could not create an ONNX Runtime session")?
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(|err| anyhow::anyhow!("Could not select the CPU for ONNX Runtime: {err}"))
 }
 
 #[cfg(feature = "bundled-ort")]

@@ -908,13 +908,8 @@ pub(crate) fn open_session(
     path: &Path,
     threads: usize,
 ) -> anyhow::Result<Session> {
-    let mut builder = Session::builder(env)
-        .with_context(|| {
-            format!(
-                "Could not create an ONNX Runtime session for {}",
-                path.display()
-            )
-        })?
+    let mut builder = crate::asr::cpu_session_builder(env)
+        .with_context(|| format!("Could not set up {}", path.display()))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|err| anyhow::anyhow!("Could not configure {}: {err:?}", path.display()))?
         .with_intra_threads(threads)
@@ -982,6 +977,23 @@ mod tests {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
+    }
+
+    /// CoreML, which `ort` picks by default on macOS, fails on an empty cache.
+    #[test]
+    fn sessions_accept_an_empty_cache() {
+        let env = crate::asr::shared_environment().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/empty-cache.onnx");
+        let mut session = open_session(&env, &path, 1).unwrap();
+        let outputs = session
+            .run(parakeet_rs::ort::inputs![
+                "past" => Tensor::from_array(([1usize, 2, 0, 4], Vec::<f32>::new())).unwrap(),
+                "new" => Tensor::from_array(([1usize, 2, 1, 4], vec![1.0f32; 8])).unwrap(),
+            ])
+            .unwrap();
+        let (shape, values) = outputs["present"].try_extract_tensor::<f32>().unwrap();
+        assert_eq!(shape.as_ref(), [1, 2, 1, 4]);
+        assert_eq!(values, [1.0; 8]);
     }
 
     #[test]

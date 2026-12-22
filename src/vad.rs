@@ -43,7 +43,7 @@ impl Vad {
     /// costs a fraction of a millisecond). The session keeps the environment
     /// alive, so the borrow ends here.
     pub fn load(path: &Path, env: &Environment) -> anyhow::Result<Self> {
-        let builder = Session::builder(env)
+        let builder = crate::asr::cpu_session_builder(env)
             .with_context(|| format!("Could not set up the voice detector ({})", path.display()))?;
         // `with_intra_threads` returns a builder-carrying error (not a
         // std error), so it maps through Display instead of context.

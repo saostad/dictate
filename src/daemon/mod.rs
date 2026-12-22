@@ -3323,6 +3323,7 @@ impl DaemonApp {
         // Let the device deliver its buffered tail before the stream is
         // dropped (the feeder drains the shared buffer next).
         recorder.drain();
+        recorder.warn_about_glitch();
         drop(recorder);
         self.finish_feeder(FeederCmd::Stop);
         self.state = new_state;
