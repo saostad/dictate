@@ -4,7 +4,7 @@
 //! lines, `key = true|false` and `key = "string"`. Keys are `sounds` and
 //! `notifications` (bool, default true), `mode`
 //! (`"whole"`/`"pauses"`/`"live"`, default `"whole"`), `model`
-//! (`"standard"`/`"fluid"`/`"fluid-pro"`/`"whisper"`/`"persian-nano"`/`"buzz-english"`/`"buzz-persian"`/`"nemotron"`/`"moonshine"`), `hotkey`
+//! (`"standard"`/`"fluid"`/`"fluid-pro"`/`"whisper"`/`"persian-nano"`/`"buzz-english"`/`"buzz-persian"`/`"avaznevis"`/`"nemotron"`/`"moonshine"`), `hotkey`
 //! (string, default `Ctrl+Shift+Space`), `microphone` (string, default `""` =
 //! the system default input) and `inference_threads` (`"auto"`, `"1"` or
 //! `"2"`, default `"auto"`) and `unload_after` (`"never"`, `"5"`, `"20"`,
@@ -120,6 +120,8 @@ pub(crate) enum SpeechModel {
     BuzzEnglish,
     /// BuzzASR Persian: Whisper-large-v3 fine-tuned for Persian (Farsi).
     BuzzPersian,
+    /// Shared offline Persian recognizer provided by Karaoke.
+    AvazNevis,
 }
 
 impl SpeechModel {
@@ -133,6 +135,7 @@ impl SpeechModel {
             SpeechModel::PersianNano => "persian-nano",
             SpeechModel::BuzzEnglish => "buzz-english",
             SpeechModel::BuzzPersian => "buzz-persian",
+            SpeechModel::AvazNevis => "avaznevis",
         }
     }
 
@@ -146,6 +149,7 @@ impl SpeechModel {
             SpeechModel::PersianNano => "Persian Nano (Cohere Transcribe)",
             SpeechModel::BuzzEnglish => "BuzzASR English",
             SpeechModel::BuzzPersian => "BuzzASR Persian",
+            SpeechModel::AvazNevis => "AvazNevis",
         }
     }
 
@@ -159,6 +163,7 @@ impl SpeechModel {
             "persian-nano" => Some(SpeechModel::PersianNano),
             "buzz-english" => Some(SpeechModel::BuzzEnglish),
             "buzz-persian" => Some(SpeechModel::BuzzPersian),
+            "avaznevis" => Some(SpeechModel::AvazNevis),
             _ => None,
         }
     }
@@ -171,6 +176,7 @@ impl SpeechModel {
             4 => SpeechModel::PersianNano,
             5 => SpeechModel::BuzzEnglish,
             6 => SpeechModel::BuzzPersian,
+            7 => SpeechModel::AvazNevis,
             _ => SpeechModel::Standard,
         }
     }
@@ -583,7 +589,7 @@ pub(crate) fn refresh_selection(file_mode: Mode, file_model: SpeechModel) {
         && ModelChoice::parse(current_model_name(value)).is_none()
     {
         eprintln!(
-            "warning: invalid DICTATE_SPEECH_MODEL {value:?}: expected standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, buzz-persian, nemotron or moonshine"
+            "warning: invalid DICTATE_SPEECH_MODEL {value:?}: expected standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, buzz-persian, avaznevis, nemotron or moonshine"
         );
     }
     let (mode, model) = resolve_selection(
@@ -868,7 +874,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                 })?;
                 chosen_model = Some(ModelChoice::parse(current_model_name(&parsed)).ok_or_else(|| {
                     format!(
-                        "config.toml line {line_number}: invalid value for \"model\": expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\" (Whole/Pauses), or \"nemotron\" / \"moonshine\" (Live)"
+                        "config.toml line {line_number}: invalid value for \"model\": expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\", \"buzz-persian\" or \"avaznevis\" (Whole/Pauses), or \"nemotron\" / \"moonshine\" (Live)"
                     )
                 })?);
             }
@@ -876,7 +882,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                 let parsed = parse_string(value).map_err(|problem| {
                     format!("config.toml line {line_number}: invalid batch_model: {problem}")
                 })?;
-                batch_model = Some(SpeechModel::parse(current_model_name(&parsed)).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro, whisper, persian-nano, buzz-english or buzz-persian"))?);
+                batch_model = Some(SpeechModel::parse(current_model_name(&parsed)).ok_or_else(|| format!("config.toml line {line_number}: batch_model must be standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, buzz-persian or avaznevis"))?);
             }
             "whole_model" | "pauses_model" | "live_model" => {
                 let mode = match key {
@@ -895,7 +901,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                         let expected = if mode == DictationMode::Live {
                             "\"nemotron\" or \"moonshine\""
                         } else {
-                            "\"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\""
+                            "\"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\", \"buzz-persian\" or \"avaznevis\""
                         };
                         format!(
                             "config.toml line {line_number}: invalid value for \"{key}\": expected {expected}"
@@ -929,7 +935,7 @@ pub(crate) fn parse(text: &str) -> Result<Settings, String> {
                     .filter(|model| model.language() == Language::Persian)
                     .ok_or_else(|| {
                         format!(
-                            "config.toml line {line_number}: invalid value for \"{key}\": expected \"persian-nano\" or \"buzz-persian\""
+                            "config.toml line {line_number}: invalid value for \"{key}\": expected \"persian-nano\", \"buzz-persian\" or \"avaznevis\""
                         )
                     })?;
                 persian_models[usize::from(key == "persian_pauses_model")] = Some(model);
@@ -1144,7 +1150,7 @@ fn render(settings: &Settings) -> String {
         remembered.live.as_str()
     ));
     text.push_str(&format!(
-        "# Persian shortcut: its own mode (\"whole\" or \"pauses\"), model for each mode (\"persian-nano\" or \"buzz-persian\") and shortcut (\"off\" turns it off).\npersian_mode = \"{}\"\npersian_whole_model = \"{}\"\npersian_pauses_model = \"{}\"\npersian_hotkey = \"{}\"\n# Load each shortcut's speech model when Dictate starts (true), or on its first use (false).\nload_models_at_start = {}\n",
+        "# Persian shortcut: its own mode (\"whole\" or \"pauses\"), model for each mode (\"persian-nano\", \"buzz-persian\" or \"avaznevis\") and shortcut (\"off\" turns it off).\npersian_mode = \"{}\"\npersian_whole_model = \"{}\"\npersian_pauses_model = \"{}\"\npersian_hotkey = \"{}\"\n# Load each shortcut's speech model when Dictate starts (true), or on its first use (false).\nload_models_at_start = {}\n",
         settings.persian.mode.as_str(),
         settings.persian.whole.as_str(),
         settings.persian.pauses.as_str(),
@@ -1207,6 +1213,24 @@ mod tests {
             "dictate-test-config-{}-{tag}-{n}/config.toml",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn avaznevis_is_a_persian_choice_in_both_modes() {
+        for mode in ["whole", "pauses"] {
+            let settings = parse(&format!(
+                "persian_mode = \"{mode}\"\npersian_{mode}_model = \"avaznevis\"\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                settings
+                    .persian
+                    .model_for(settings.persian.mode)
+                    .unwrap()
+                    .as_str(),
+                "avaznevis"
+            );
+        }
     }
 
     #[test]
@@ -1337,7 +1361,7 @@ mod tests {
         assert!(err.contains("line 1"), "unexpected: {err}");
         assert!(
             err.contains(
-                "expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\" or \"buzz-persian\""
+                "expected \"standard\", \"fluid\", \"fluid-pro\", \"whisper\", \"persian-nano\", \"buzz-english\", \"buzz-persian\" or \"avaznevis\""
             ),
             "unexpected: {err}"
         );

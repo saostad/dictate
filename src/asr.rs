@@ -20,6 +20,7 @@ enum Engine {
     Cohere(crate::cohere::CohereModel),
     // Boxed: the model with its voice detector dwarfs the other variants.
     Buzz(Box<crate::buzz::BuzzModel>),
+    AvazNevis(Box<crate::avaznevis::Recognizer>),
 }
 
 pub struct Asr {
@@ -532,6 +533,10 @@ impl Asr {
             SpeechModel::BuzzEnglish => {
                 Self::load_buzz(&crate::model::buzz_english_model_dir_checked()?)
             }
+            SpeechModel::AvazNevis => Ok(Self {
+                engine: Engine::AvazNevis(Box::new(crate::avaznevis::Recognizer::load()?)),
+                cpu_fallback: None,
+            }),
             SpeechModel::BuzzPersian => {
                 Self::load_buzz(&crate::model::buzz_persian_model_dir_checked()?)
             }
@@ -551,6 +556,7 @@ impl Asr {
             Engine::Cohere(model) => model
                 .transcribe(samples)
                 .map(|text| text.trim().to_string()),
+            Engine::AvazNevis(model) => model.transcribe(samples).map(|result| result.text),
             Engine::Buzz(model) => model
                 .transcribe(samples)
                 .map(|text| text.trim().to_string()),
@@ -585,6 +591,7 @@ impl Asr {
             Engine::Cohere(_) => {
                 anyhow::bail!("The Persian speech models do not expose word timestamps")
             }
+            Engine::AvazNevis(model) => model.transcribe(samples).map(|result| result.words),
             Engine::Buzz(_) => {
                 anyhow::bail!("The BuzzASR speech models do not expose word timestamps")
             }

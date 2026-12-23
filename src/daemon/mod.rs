@@ -2237,6 +2237,11 @@ impl DaemonApp {
         if target == current {
             return;
         }
+        if target.model == crate::config::ModelChoice::AvazNevis && target.model != current.model {
+            // Validate the shared runtime before committing the selection, even on lazy load.
+            self.begin_switch(target);
+            return;
+        }
         if switch_needs_download(target, self.loaded_persian_model) {
             self.begin_switch(target);
             return;
@@ -3716,6 +3721,7 @@ fn switch_needs_download(target: SwitchTarget, loaded: Option<crate::config::Spe
                     && crate::model::persian_nano_update_pending())
         }
         ModelChoice::BuzzEnglish => crate::model::buzz_english_model_dir_checked().is_err(),
+        ModelChoice::AvazNevis => false, // installed and updated by Karaoke
         ModelChoice::BuzzPersian => crate::model::buzz_persian_model_dir_checked().is_err(),
     };
     model_missing
@@ -3817,6 +3823,9 @@ fn download_for_switch(
         }
         ModelChoice::BuzzEnglish => {
             crate::model::download_buzz_english_files_with_progress(&mut on_progress)
+        }
+        ModelChoice::AvazNevis => {
+            crate::avaznevis::paths().and_then(|_| crate::model::download_vad())
         }
         ModelChoice::BuzzPersian => {
             crate::model::download_buzz_persian_files_with_progress(&mut on_progress)

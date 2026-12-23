@@ -321,7 +321,7 @@ pub(crate) fn mode_heading_label(mode: DictationMode, active: DictationMode) -> 
 
 /// Label of one model under a mode heading, with its download size.
 pub(crate) fn model_menu_label(model: ModelChoice) -> String {
-    format!("    {} (~{})", model.display_name(), model.download_size())
+    format!("    {}", model.menu_label())
 }
 
 /// One row of a language's submenu.
@@ -833,6 +833,10 @@ mod tests {
                     Selection::new(DictationMode::Whole, ModelChoice::BuzzPersian).unwrap(),
                     "    BuzzASR Persian (~1.65 GB)".to_string()
                 ),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Whole, ModelChoice::AvazNevis).unwrap(),
+                    "    AvazNevis (Karaoke)".to_string()
+                ),
                 MenuEntry::Separator,
                 MenuEntry::Heading(DictationMode::Pauses),
                 MenuEntry::Choice(
@@ -842,6 +846,10 @@ mod tests {
                 MenuEntry::Choice(
                     Selection::new(DictationMode::Pauses, ModelChoice::BuzzPersian).unwrap(),
                     "    BuzzASR Persian (~1.65 GB)".to_string()
+                ),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Pauses, ModelChoice::AvazNevis).unwrap(),
+                    "    AvazNevis (Karaoke)".to_string()
                 ),
             ]
         );

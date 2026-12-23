@@ -63,7 +63,21 @@ struct Model {
     label: &'static str,
     flag: &'static str,
 }
+impl Model {
+    fn language(&self) -> &'static str {
+        match self.engine {
+            "avaznevis" | "persian-nano" | "buzz-persian" => "fa",
+            _ => "en",
+        }
+    }
+}
 const MODELS: &[Model] = &[
+    Model {
+        id: "avaznevis",
+        engine: "avaznevis",
+        label: "AvazNevis (Karaoke)",
+        flag: "",
+    },
     Model {
         id: "parakeet-tdt-0-6b-v2",
         engine: "standard",
@@ -122,6 +136,7 @@ const MODELS: &[Model] = &[
 fn installed(m: &Model) -> bool {
     use crate::model::*;
     match m.engine {
+        "avaznevis" => return crate::avaznevis::paths().is_ok(),
         "standard" => model_dir_checked(),
         "whisper" => whisper_model_dir_checked(),
         "fluid" => fluid_model_dir_checked(),
@@ -140,6 +155,7 @@ fn installed(m: &Model) -> bool {
 fn model_dir(m: &Model) -> anyhow::Result<std::path::PathBuf> {
     use crate::model::*;
     match m.engine {
+        "avaznevis" => crate::avaznevis::paths().map(|(root, _)| root),
         "standard" => model_dir(),
         "whisper" => whisper_model_dir(),
         "fluid" => fluid_model_dir(),
@@ -152,6 +168,9 @@ fn model_dir(m: &Model) -> anyhow::Result<std::path::PathBuf> {
     }
 }
 fn size(m: &Model) -> u64 {
+    if m.engine == "avaznevis" {
+        return 0;
+    } // no private copy of the shared cache
     if !installed(m) {
         return crate::model::download_size(m.engine);
     }
@@ -176,6 +195,9 @@ fn default_model(settings: &Settings) -> &'static Model {
         .expect("model catalog")
 }
 fn device(m: &Model) -> &'static str {
+    if m.engine == "avaznevis" {
+        return "karaoke";
+    }
     if m.engine == "whisper"
         && matches!(
             crate::whisper_device::last_for_thread().or_else(crate::whisper_device::last),
@@ -188,6 +210,9 @@ fn device(m: &Model) -> &'static str {
     }
 }
 fn missing(m: &Model) -> ApiError {
+    if m.engine == "avaznevis" {
+        return ApiError::new(503, Some(3), "model_missing", crate::avaznevis::SETUP);
+    }
     ApiError::new(
         503,
         Some(3),
@@ -354,7 +379,7 @@ impl Transcriber for Native {
         if text.trim().is_empty() {
             return Err(empty());
         }
-        let mut value = json!({"contract":1,"version":VERSION,"text":text,"language":"en","languageProbability":null,"durationSec":duration,"model":r.model.id,"device":device(r.model),"timings":{"loadMs":load_ms,"transcribeMs":start.elapsed().as_millis()}});
+        let mut value = json!({"contract":1,"version":VERSION,"text":text,"language":r.model.language(),"languageProbability":null,"durationSec":duration,"model":r.model.id,"device":device(r.model),"timings":{"loadMs":load_ms,"transcribeMs":start.elapsed().as_millis()}});
         if r.segments {
             value["segments"] = json!(segments);
         }
@@ -580,13 +605,14 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
             .ok_or_else(|| ApiError::bad("Unknown model; see /v1/capabilities"))?,
     };
     match field("language")?.unwrap_or("auto") {
-        "en" | "auto" => {}
-        "fa" => {
+        "auto" => {}
+        language if language == model.language() => {}
+        "en" | "fa" => {
             return Err(ApiError::new(
                 422,
                 Some(7),
                 "language_unsupported",
-                "This model supports English only",
+                "Select a model that supports the requested language.",
             ));
         }
         _ => return Err(ApiError::bad("language must be fa, en or auto")),
@@ -616,7 +642,7 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
     })
 }
 fn capabilities(settings: &Settings) -> Value {
-    json!({"contract":1,"version":VERSION,"models":MODELS.iter().map(|m|json!({"id":m.id,"label":m.label,"languages":["en"],"installed":installed(m),"sizeBytes":size(m)})).collect::<Vec<_>>(),"inputFormats":["wav","mp3","flac","ogg/vorbis","aac","m4a","webm/vorbis","mkv","mp4"],"languages":["en","auto"],"device":device(default_model(settings)),"limits":{"maxDurationSec":settings.server.max_duration_secs,"maxUploadBytes":settings.server.max_upload_bytes,"maxConcurrency":settings.server.max_concurrency,"maxQueue":settings.server.max_queue,"maxHandlers":settings.server.max_handlers}})
+    json!({"contract":1,"version":VERSION,"models":MODELS.iter().map(|m|json!({"id":m.id,"label":m.label,"languages":[m.language()],"installed":installed(m),"sizeBytes":size(m)})).collect::<Vec<_>>(),"inputFormats":["wav","mp3","flac","ogg/vorbis","aac","m4a","webm/vorbis","mkv","mp4"],"languages":["en","fa","auto"],"device":device(default_model(settings)),"limits":{"maxDurationSec":settings.server.max_duration_secs,"maxUploadBytes":settings.server.max_upload_bytes,"maxConcurrency":settings.server.max_concurrency,"maxQueue":settings.server.max_queue,"maxHandlers":settings.server.max_handlers}})
 }
 fn health_json(missing: Value, auth: bool, models: BTreeSet<String>) -> Value {
     json!({"contract":1,"version":VERSION,"ready":missing.as_array().is_some_and(|m| m.is_empty()),"missing":missing,"auth":if auth {"token"} else {"none"},"modelsLoaded":models})
@@ -1219,7 +1245,7 @@ mod tests {
             if r.file == b"missing" {
                 return Err(missing(r.model));
             }
-            let mut v = json!({"contract":1,"version":VERSION,"text":"hello","language":"en","languageProbability":null,"model":r.model.id,"durationSec":1.,"device":"cpu","timings":{"loadMs":0,"transcribeMs":0}});
+            let mut v = json!({"contract":1,"version":VERSION,"text":"hello","language":r.model.language(),"languageProbability":null,"model":r.model.id,"durationSec":1.,"device":"cpu","timings":{"loadMs":0,"transcribeMs":0}});
             if r.segments {
                 v["segments"] = json!([{"start":0.,"end":1.,"text":"hello"}]);
             }
@@ -1403,6 +1429,24 @@ mod tests {
             assert!(!authorized(Some(&digest("secret")), candidate));
         }
     }
+    #[test]
+    fn avaznevis_accepts_persian_and_rejects_english() {
+        let server = TestServer::start(Settings::default(), None, |_| Box::new(Fake));
+        for (language, status) in [("fa", 200), ("auto", 200), ("en", 422)] {
+            let parts = [
+                ("file", b"clip".as_slice()),
+                ("model", b"avaznevis"),
+                ("language", language.as_bytes()),
+            ];
+            let (code, reply, _) = server.request("POST", "/v1/transcribe", &body(&parts), "");
+            assert_eq!(code, status);
+            if code == 200 {
+                assert_eq!(reply["model"], "avaznevis");
+                assert_eq!(reply["language"], "fa");
+            }
+        }
+    }
+
     #[test]
     fn multipart_validation_and_shape() {
         let server = TestServer::start(Settings::default(), None, |_| Box::new(Fake));

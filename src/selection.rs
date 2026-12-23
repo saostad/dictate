@@ -91,10 +91,11 @@ pub(crate) enum ModelChoice {
     PersianNano,
     BuzzEnglish,
     BuzzPersian,
+    AvazNevis,
 }
 impl ModelChoice {
     /// Every model, in menu order (grouped by language).
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Parakeet,
         Self::Fluid,
         Self::Whisper,
@@ -104,6 +105,7 @@ impl ModelChoice {
         Self::BuzzEnglish,
         Self::PersianNano,
         Self::BuzzPersian,
+        Self::AvazNevis,
     ];
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -116,6 +118,7 @@ impl ModelChoice {
             Self::PersianNano => "persian-nano",
             Self::BuzzEnglish => "buzz-english",
             Self::BuzzPersian => "buzz-persian",
+            Self::AvazNevis => "avaznevis",
         }
     }
     pub(crate) const fn display_name(self) -> &'static str {
@@ -129,11 +132,12 @@ impl ModelChoice {
             Self::PersianNano => SpeechModel::PersianNano.display_name(),
             Self::BuzzEnglish => SpeechModel::BuzzEnglish.display_name(),
             Self::BuzzPersian => SpeechModel::BuzzPersian.display_name(),
+            Self::AvazNevis => SpeechModel::AvazNevis.display_name(),
         }
     }
     pub(crate) const fn language(self) -> Language {
         match self {
-            Self::PersianNano | Self::BuzzPersian => Language::Persian,
+            Self::PersianNano | Self::BuzzPersian | Self::AvazNevis => Language::Persian,
             _ => Language::English,
         }
     }
@@ -148,6 +152,14 @@ impl ModelChoice {
             Self::FluidPro => "801 MB",
             Self::PersianNano => "660 MB",
             Self::BuzzEnglish | Self::BuzzPersian => "1.65 GB",
+            Self::AvazNevis => "Karaoke",
+        }
+    }
+    pub(crate) fn menu_label(self) -> String {
+        if self == Self::AvazNevis {
+            format!("{} (Karaoke)", self.display_name())
+        } else {
+            format!("{} (~{})", self.display_name(), self.download_size())
         }
     }
     pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -161,6 +173,7 @@ impl ModelChoice {
             "persian-nano" => Some(Self::PersianNano),
             "buzz-english" => Some(Self::BuzzEnglish),
             "buzz-persian" => Some(Self::BuzzPersian),
+            "avaznevis" => Some(Self::AvazNevis),
             _ => None,
         }
     }
@@ -173,6 +186,7 @@ impl ModelChoice {
             Self::PersianNano => Some(SpeechModel::PersianNano),
             Self::BuzzEnglish => Some(SpeechModel::BuzzEnglish),
             Self::BuzzPersian => Some(SpeechModel::BuzzPersian),
+            Self::AvazNevis => Some(SpeechModel::AvazNevis),
             Self::Nemotron | Self::Moonshine => None,
         }
     }
@@ -399,6 +413,7 @@ impl Selection {
                 SpeechModel::PersianNano => ModelChoice::PersianNano,
                 SpeechModel::BuzzEnglish => ModelChoice::BuzzEnglish,
                 SpeechModel::BuzzPersian => ModelChoice::BuzzPersian,
+                SpeechModel::AvazNevis => ModelChoice::AvazNevis,
             },
         };
         Self { mode, model }
@@ -454,6 +469,7 @@ mod tests {
             ModelChoice::PersianNano,
             ModelChoice::BuzzEnglish,
             ModelChoice::BuzzPersian,
+            ModelChoice::AvazNevis,
         ] {
             for mode in [
                 DictationMode::Whole,

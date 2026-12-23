@@ -173,6 +173,7 @@ dictate transcribe --fluid-pro x.wav
 dictate transcribe --persian-nano x.wav
 dictate transcribe --buzz-english x.wav
 dictate transcribe --buzz-persian x.wav
+dictate transcribe --avaznevis x.wav    # uses the local Karaoke installation
 dictate transcribe --whisper x.wav
 dictate transcribe --live x.wav
 dictate transcribe --moonshine x.wav
@@ -384,7 +385,7 @@ restarting the daemon:
 | English mode | `dictate config set mode <value>` |
 | English speech model | `dictate config set model <value>` |
 | Persian mode | `dictate config set persian-mode whole` / `pauses` |
-| Persian speech model | `dictate config set persian-model persian-nano` / `buzz-persian` |
+| Persian speech model | `dictate config set persian-model persian-nano` / `buzz-persian` / `avaznevis` |
 | Persian shortcut | `dictate config set persian-shortcut Ctrl+Alt+Space` (or `off`) |
 | Load models when Dictate starts | `dictate config set load-at-start on` / `off` |
 | Inference threads | `dictate config set inference-threads <value>` |
@@ -620,7 +621,7 @@ Saved `model` values select the English engine: `"standard"` (Parakeet;
 retained for compatibility), `"fluid"`, `"fluid-pro"`, `"whisper"`,
 `"buzz-english"`, `"nemotron"`, or `"moonshine"`. The Persian shortcut has its
 own keys: `persian_mode` (`"whole"` or `"pauses"`), `persian_whole_model` and
-`persian_pauses_model` (`"persian-nano"` or `"buzz-persian"`), and
+`persian_pauses_model` (`"persian-nano"`, `"buzz-persian"` or `"avaznevis"`), and
 `persian_hotkey` (a shortcut, or `"off"`). A settings file from before
 per-language shortcuts that used a Persian model is moved to the Persian
 profile once, with a backup, and English gets Parakeet.
@@ -653,7 +654,7 @@ typed once it has loaded. With `load_models_at_start = false`, a Live
 Dictate says so when it happens.
 
 Nemotron uses `mode = "live"` and `model = "nemotron"`. Streaming selections
-also retain `batch_model` (standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, or buzz-persian), the last Whole/Pauses
+also retain `batch_model` (standard, fluid, fluid-pro, whisper, persian-nano, buzz-english, buzz-persian, or avaznevis), the last Whole/Pauses
 model used for startup fallback and the batch-only `listen` / unflagged
 `transcribe` commands. Use `transcribe --live` or `--moonshine` to explicitly
 transcribe a file with a streaming model.
@@ -739,6 +740,21 @@ another test, so its times are upper bounds.
 | 15 with several sentences, about 44 s (stitched Neyshekar clips) | 7.7% WER, 6.3 s | 54.0% WER, 8.6 s | 57.6% WER, 24.4 s |
 | 40 of continuous reading, about 20 s (FLEURS) | 9.5% WER, 2.9 s | 23.8% WER, 7.4 s | 17.3% WER, 15.2 s |
 | Peak memory | 1.8 GB | 1.8 GB | 3.5 GB |
+
+**AvazNevis (Karaoke)** is available under Persian in both Whole recording and
+Type at pauses. Choose AvazNevis and the transformers engine in Karaoke's
+Transcription settings. Enable **Mark Persian short vowels from audio** there
+to include high-confidence vowels. Process a Persian recording in Karaoke once
+to populate its offline model cache. Dictate sends mono audio over a private
+pipe to that same recognizer. A cold first recording takes longer.
+
+On macOS, Dictate uses `/Applications/Karaoke.app/Contents/Resources/app`
+and `~/Karaoke/runtime/ai-apple/bin/python`. Custom installations can set
+`DICTATE_AVAZNEVIS_ROOT` to the absolute folder containing the karaoke package
+and `DICTATE_AVAZNEVIS_PYTHON` to its AI Python executable.
+`DICTATE_AVAZNEVIS_TIMEOUT_SECONDS` accepts a positive whole number (default 120).
+Settings are read for each request. A missing engine or failed transcription
+returns an error and keeps the recording out of other recognizers.
 
 [Persian Nano](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa) is Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi) on
 about 235 hours of openly licensed speech, released under Apache 2.0; `dictate
@@ -917,8 +933,10 @@ curl -F file=@clip.wav -F segments=true -F model=whisper-tiny-en \
 ```
 
 The configured default model determines readiness. Capabilities list stable model
-IDs, installation status, disk/download sizes and limits. Today's models support
-English only: `language=fa` returns 422/code 7; `auto` uses English.
+IDs, installation status, disk/download sizes and limits. Use `model=avaznevis`
+with `language=fa` for Persian. Auto uses the selected model's language. An
+incompatible language returns 422/code 7. Shared Karaoke models use no extra
+download space and report `device=karaoke` because Karaoke selects the device.
 `languageProbability` is `null` because these single-language engines do not
 expose a language detector. Segments, when requested, use audio segment bounds
 rather than estimated word timestamps. Text is transcribed without translation

@@ -11,6 +11,7 @@ compile_error!(
 mod asr;
 mod audio;
 mod autostart;
+mod avaznevis;
 mod benchmark;
 mod buzz;
 mod cli;

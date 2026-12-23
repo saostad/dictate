@@ -27,7 +27,7 @@ impl<'a> Options<'a> {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fluid" | "--fluid-pro" | "--whisper" | "--live" | "--moonshine"
-                | "--persian-nano" | "--buzz-english" | "--buzz-persian" => {
+                | "--persian-nano" | "--buzz-english" | "--buzz-persian" | "--avaznevis" => {
                     if options.engine.replace(arg.as_str()).is_some() {
                         return Err(bad());
                     }
@@ -189,6 +189,10 @@ impl Engine {
             "buzz-english" => Self::Batch(
                 asr::Asr::load_buzz(&model::buzz_english_model_dir_checked()?)?,
                 false,
+            ),
+            "avaznevis" => Self::Batch(
+                asr::Asr::load_model(crate::config::SpeechModel::AvazNevis)?,
+                true,
             ),
             "buzz-persian" => Self::Batch(
                 asr::Asr::load_buzz(&model::buzz_persian_model_dir_checked()?)?,

@@ -47,7 +47,7 @@ pub(crate) const MODE_OPTIONS: [(Mode, &str, &str); 3] = [
 ];
 
 /// All speech models offered on the page, with a radio label and choice guidance.
-pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 9] = [
+pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
     (
         SpeechModel::Parakeet,
         SpeechModel::Parakeet.display_name(),
@@ -92,6 +92,11 @@ pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 9] = [
         SpeechModel::BuzzPersian,
         SpeechModel::BuzzPersian.display_name(),
         "Whisper-large-v3 tuned for Persian (Farsi); no punctuation and slow on CPUs.",
+    ),
+    (
+        SpeechModel::AvazNevis,
+        SpeechModel::AvazNevis.display_name(),
+        "Uses Karaoke’s local Persian model and its short-vowel setting.",
     ),
 ];
 
@@ -697,11 +702,11 @@ fn speech_model_section(
     let selected = page_selection(view, language);
     ui.strong(speech_model_heading(selected.mode));
     let busy = view.shortcut_busy || view.switch_target.is_some();
-    for (model, label, explanation) in SPEECH_MODEL_OPTIONS
+    for (model, _, explanation) in SPEECH_MODEL_OPTIONS
         .into_iter()
         .filter(|(model, _, _)| model.language() == language && model.supports(selected.mode))
     {
-        let label = format!("{label} (~{})", model.download_size());
+        let label = model.menu_label();
         if ui
             .add_enabled(
                 !busy && model.available(),
@@ -1757,39 +1762,45 @@ mod tests {
         let models: Vec<String> = text
             .iter()
             .map(|text| text.galley.text().to_owned())
-            .filter(|label| label.contains("(~"))
+            .filter(|label| label.contains("(~") || label.ends_with("(Karaoke)"))
             .collect();
         assert_eq!(
             models,
             [
                 "Persian Nano (Cohere Transcribe) (~660 MB)",
-                "BuzzASR Persian (~1.65 GB)"
+                "BuzzASR Persian (~1.65 GB)",
+                "AvazNevis (Karaoke)"
             ]
         );
         assert_eq!(models, tray_models(Language::Persian, Mode::Whole));
-        let buzz = text.iter().find(|t| t.galley.text() == models[1]).unwrap();
-        let pos = buzz.pos + buzz.galley.size() / 2.0;
-        for pressed in [true, false] {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                &mut draw,
-            );
-            output.textures_delta.clear();
+        for label in &models[1..] {
+            let choice = text.iter().find(|t| t.galley.text() == label).unwrap();
+            let pos = choice.pos + choice.galley.size() / 2.0;
+            for pressed in [true, false] {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    &mut draw,
+                );
+                output.textures_delta.clear();
+            }
         }
         assert_eq!(
             actions,
-            vec![PageAction::SelectSpeechModel(SpeechModel::BuzzPersian)]
+            vec![
+                PageAction::SelectSpeechModel(SpeechModel::BuzzPersian),
+                PageAction::SelectSpeechModel(SpeechModel::AvazNevis)
+            ]
         );
     }
 
@@ -1872,6 +1883,7 @@ mod tests {
                 SpeechModel::BuzzEnglish,
                 SpeechModel::PersianNano,
                 SpeechModel::BuzzPersian,
+                SpeechModel::AvazNevis,
             ]
         );
         assert_eq!(SPEECH_MODEL_OPTIONS[0].1, "Parakeet TDT 0.6B v2");
