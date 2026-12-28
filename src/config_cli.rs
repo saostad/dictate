@@ -339,7 +339,7 @@ pub(crate) fn print_values() {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    println!("persian-mode: whole, pauses");
+    println!("persian-mode: whole, pauses, live");
     println!(
         "persian-model: {}",
         config::Language::Persian

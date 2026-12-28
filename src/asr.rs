@@ -21,6 +21,7 @@ enum Engine {
     // Boxed: the model with its voice detector dwarfs the other variants.
     Buzz(Box<crate::buzz::BuzzModel>),
     AvazNevis(Box<crate::avaznevis::Recognizer>),
+    TinyAsr(Box<crate::tinyasr_engine::TinyAsrModel>),
 }
 
 pub struct Asr {
@@ -175,10 +176,10 @@ pub(crate) fn join_words(words: &[Word]) -> String {
     let mut out = String::new();
     for (index, word) in words.iter().enumerate() {
         let text = word.text.as_str();
-        let is_standalone_punct = text.len() == 1
+        let is_standalone_punct = text.chars().count() == 1
             && text
                 .chars()
-                .all(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')'));
+                .all(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | '،' | '؛' | '؟'));
         if index > 0 && !is_standalone_punct {
             out.push(' ');
         }
@@ -188,7 +189,7 @@ pub(crate) fn join_words(words: &[Word]) -> String {
 }
 
 /// Punctuation held back between streaming pieces.
-const BOUNDARY_PUNCT: &[char] = &['.', ',', '!', '?', ';', ':'];
+const BOUNDARY_PUNCT: &[char] = &['.', ',', '!', '?', ';', ':', '،', '؛', '؟'];
 
 /// Trailing punctuation of one word (`.,?!;:`), if any.
 pub(crate) fn trailing_punct(word: &str) -> Option<char> {
@@ -317,7 +318,7 @@ fn disjoint_boundary(
 
 /// Whether punctuation ends a sentence rather than a clause.
 fn is_sentence_end(punct: char) -> bool {
-    matches!(punct, '.' | '!' | '?')
+    matches!(punct, '.' | '!' | '?' | '؟')
 }
 
 /// Move leading punctuation (standalone tokens and prefixes) into the
@@ -514,6 +515,39 @@ impl Asr {
         })
     }
 
+    /// Load TinyASR Persian from `dir` together with the shared Silero VAD.
+    pub fn load_tinyasr_persian(dir: &Path) -> anyhow::Result<Self> {
+        Self::load_tinyasr_persian_with_threads(dir, intra_threads())
+    }
+
+    /// Load TinyASR Persian with an explicit thread count.
+    pub(crate) fn load_tinyasr_persian_with_threads(
+        dir: &Path,
+        threads: usize,
+    ) -> anyhow::Result<Self> {
+        let vad_path = crate::model::vad_model_path_checked()?;
+        let model = crate::tinyasr_engine::TinyAsrModel::load_with_threads(dir, &vad_path, threads)
+            .with_context(|| {
+                format!(
+                    "Loading TinyASR Persian from {} failed. If this keeps happening, delete that folder and run \"dictate download --tinyasr-persian\" again",
+                    dir.display()
+                )
+            })?;
+        eprintln!("using {threads} threads");
+        Ok(Self {
+            engine: Engine::TinyAsr(Box::new(model)),
+            cpu_fallback: None,
+        })
+    }
+
+    /// Access the resident TinyASR model for Live streaming sessions.
+    pub(crate) fn tinyasr(&self) -> Option<&crate::tinyasr_engine::TinyAsrModel> {
+        match &self.engine {
+            Engine::TinyAsr(model) => Some(model),
+            _ => None,
+        }
+    }
+
     /// Load the speech model selected in the settings (`model = "standard"`,
     /// `"fluid"` or `"whisper"`, with `DICTATE_SPEECH_MODEL` winning).
     pub fn load_configured() -> anyhow::Result<Self> {
@@ -540,6 +574,9 @@ impl Asr {
             SpeechModel::BuzzPersian => {
                 Self::load_buzz(&crate::model::buzz_persian_model_dir_checked()?)
             }
+            SpeechModel::TinyAsrPersian => {
+                Self::load_tinyasr_persian(&crate::model::tinyasr_persian_model_dir_checked()?)
+            }
         }
     }
 
@@ -558,6 +595,9 @@ impl Asr {
                 .map(|text| text.trim().to_string()),
             Engine::AvazNevis(model) => model.transcribe(samples).map(|result| result.text),
             Engine::Buzz(model) => model
+                .transcribe(samples)
+                .map(|text| text.trim().to_string()),
+            Engine::TinyAsr(model) => model
                 .transcribe(samples)
                 .map(|text| text.trim().to_string()),
         };
@@ -595,6 +635,7 @@ impl Asr {
             Engine::Buzz(_) => {
                 anyhow::bail!("The BuzzASR speech models do not expose word timestamps")
             }
+            Engine::TinyAsr(model) => model.transcribe_words(samples),
         };
         match result {
             Err(err) if self.activate_cpu_fallback(&err)? => self.transcribe_words(samples),

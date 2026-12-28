@@ -23,10 +23,10 @@ pub(crate) enum Action<'a> {
 pub(crate) fn command_usage(command: &str) -> Option<&'static str> {
     Some(match command {
         "download" => {
-            "Usage: dictate download [--live | --fluid | --fluid-pro | --whisper | --moonshine | --persian-nano | --buzz-english | --buzz-persian]"
+            "Usage: dictate download [--live | --fluid | --fluid-pro | --whisper | --moonshine | --tinyasr-persian | --persian-nano | --buzz-english | --buzz-persian]"
         }
         "transcribe" => {
-            "Usage: dictate transcribe [--avaznevis | --live | --fluid | --fluid-pro | --whisper | --moonshine | --persian-nano | --buzz-english | --buzz-persian] [--segmented] [--format txt|json|srt|vtt] [-o FILE | --output FILE] <path | ->\nFormats: WAV, MP3, AAC-LC/M4A, FLAC, OGG/Vorbis, audio in MP4/MOV/MKV/WebM. Opus is not supported. Stdin (-) is spooled to disk.\nLong files use pause segmentation; --segmented also segments short clips. Whisper/Live/Moonshine use segment timestamps. Output files are saved atomically; input cannot be overwritten."
+            "Usage: dictate transcribe [--avaznevis | --live | --fluid | --fluid-pro | --whisper | --moonshine | --tinyasr-persian | --persian-nano | --buzz-english | --buzz-persian] [--segmented] [--format txt|json|srt|vtt] [-o FILE | --output FILE] <path | ->\nFormats: WAV, MP3, AAC-LC/M4A, FLAC, OGG/Vorbis, audio in MP4/MOV/MKV/WebM. Opus is not supported. Stdin (-) is spooled to disk.\nLong files use pause segmentation; --segmented also segments short clips. Whisper/Live/Moonshine use segment timestamps. Output files are saved atomically; input cannot be overwritten."
         }
         "serve" => crate::server::USAGE,
         "listen" => "Usage: dictate listen",
@@ -63,6 +63,7 @@ fn model_flag(flag: &str) -> bool {
             | "--fluid-pro"
             | "--whisper"
             | "--moonshine"
+            | "--tinyasr-persian"
             | "--persian-nano"
             | "--buzz-english"
             | "--buzz-persian"
@@ -236,6 +237,18 @@ mod tests {
             let err = parse(&args(&arguments)).unwrap_err();
             assert!(err.0.contains("persian-nano"), "{arguments:?}: {}", err.0);
             assert_eq!(err.0, crate::config::PERSIAN_2B_REMOVED);
+        }
+    }
+
+    #[test]
+    fn tinyasr_persian_cli_flags_and_persian_live_config_parse() {
+        for ok in [
+            vec!["download", "--tinyasr-persian"],
+            vec!["transcribe", "--tinyasr-persian", "clip.wav"],
+            vec!["config", "set", "persian-model", "tinyasr-persian"],
+            vec!["config", "set", "persian-mode", "live"],
+        ] {
+            assert!(parse(&args(&ok)).is_ok(), "{ok:?}");
         }
     }
 

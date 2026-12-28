@@ -162,6 +162,22 @@ const VAD_FILE_SIZE: u64 = 2_327_524;
 const PROGRESS_STEP_PERCENT: u64 = 5;
 const MB: u64 = 1_000_000;
 
+/// TinyASR Persian (Telegram Zapformer INT4) from Hugging Face, pinned to one
+/// repository revision and verified by size and SHA-256 both before and after
+/// gzip decompression. Reuses the shared Silero VAD v6 file.
+const TINYASR_PERSIAN_REVISION: &str = "7a22af6ecb5b28aab96afb92be6b528b079a4d7d";
+const TINYASR_PERSIAN_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve";
+const TINYASR_PERSIAN_DIR_NAME: &str = "tinyasr-fa";
+const TINYASR_PERSIAN_REMOTE_PATH: &str = "models/fa.tzf.gz";
+const TINYASR_PERSIAN_ARCHIVE_NAME: &str = "fa.tzf.gz";
+const TINYASR_PERSIAN_ARCHIVE_SIZE: u64 = 35_815_690;
+const TINYASR_PERSIAN_ARCHIVE_SHA256: &str =
+    "88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f";
+const TINYASR_PERSIAN_FILE_NAME: &str = "fa.tzf";
+const TINYASR_PERSIAN_FILE_SIZE: u64 = 40_114_515;
+const TINYASR_PERSIAN_FILE_SHA256: &str =
+    "a80a02ad9ebf8d07b44ab748f7117a76406dab060b4db24d919095e4aab18d8e";
+
 /// Whisper Tiny English (whisper.cpp GGML Q8_0) from the official whisper.cpp
 /// model repository, pinned to one repository revision and verified by size
 /// and SHA-256.
@@ -299,6 +315,11 @@ fn whisper_dir_for(model_dir: &Path) -> PathBuf {
     sibling_dir_for(model_dir, WHISPER_DIR_NAME)
 }
 
+/// TinyASR Persian dir: the sibling `tinyasr-fa`.
+fn tinyasr_persian_dir_for(model_dir: &Path) -> PathBuf {
+    sibling_dir_for(model_dir, TINYASR_PERSIAN_DIR_NAME)
+}
+
 /// Moonshine Tiny Streaming dir: the sibling
 /// `moonshine-tiny-streaming-en`.
 fn moonshine_dir_for(model_dir: &Path) -> PathBuf {
@@ -400,6 +421,45 @@ pub fn check_whisper_model_dir(dir: &Path) -> anyhow::Result<()> {
 pub fn whisper_model_dir_checked() -> anyhow::Result<PathBuf> {
     let dir = whisper_model_dir()?;
     check_whisper_model_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The TinyASR Persian model directory. Creates nothing.
+pub fn tinyasr_persian_model_dir() -> anyhow::Result<PathBuf> {
+    Ok(tinyasr_persian_dir_for(&model_dir()?))
+}
+
+/// The uncompressed TinyASR Persian model file inside its directory.
+pub(crate) fn tinyasr_persian_model_path_in(dir: &Path) -> PathBuf {
+    dir.join(TINYASR_PERSIAN_FILE_NAME)
+}
+
+/// Error unless `fa.tzf` exists in `dir` with the pinned size.
+pub fn check_tinyasr_persian_model_dir(dir: &Path) -> anyhow::Result<()> {
+    let path = tinyasr_persian_model_path_in(dir);
+    let len = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    if path.is_file() && len == TINYASR_PERSIAN_FILE_SIZE {
+        return Ok(());
+    }
+    let problem = if path.is_file() {
+        format!("has wrong size ({len} bytes, expected {TINYASR_PERSIAN_FILE_SIZE})")
+    } else {
+        "is missing".to_string()
+    };
+    anyhow::bail!(
+        "TinyASR Persian model file {TINYASR_PERSIAN_FILE_NAME} {problem} in {}. Run \"dictate download --tinyasr-persian\" first (about 34 MB).",
+        dir.display()
+    )
+}
+
+/// The TinyASR Persian model directory, checked together with its shared
+/// Silero VAD model file.
+pub fn tinyasr_persian_model_dir_checked() -> anyhow::Result<PathBuf> {
+    let dir = tinyasr_persian_model_dir()?;
+    check_tinyasr_persian_model_dir(&dir)?;
+    vad_model_path_checked().with_context(|| {
+        "TinyASR Persian needs the Silero voice detector. Run \"dictate download --tinyasr-persian\" first"
+    })?;
     Ok(dir)
 }
 
@@ -804,6 +864,113 @@ where
     F: FnMut(u64, u64),
 {
     download_pinned(&PERSIAN_NANO, progress)
+}
+
+/// Download TinyASR Persian (`fa.tzf.gz`, ~34 MB) plus the shared Silero voice
+/// detector, without downloading the English Parakeet model.
+pub fn download_tinyasr_persian() -> anyhow::Result<()> {
+    download_tinyasr_persian_files_with_progress(|_, _| {})?;
+    let dir = tinyasr_persian_model_dir()?;
+    eprintln!("TinyASR Persian ready in {}", dir.display());
+    Ok(())
+}
+
+/// Download and unpack TinyASR Persian (`fa.tzf`), verifying both the
+/// compressed archive and the unpacked model by exact size and SHA-256.
+/// Also ensures Silero VAD is present because TinyASR loads it directly.
+pub fn download_tinyasr_persian_files_with_progress<F>(mut progress: F) -> anyhow::Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    let dir = tinyasr_persian_model_dir()?;
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("Could not create model directory {}", dir.display()))?;
+    let dest = dir.join(TINYASR_PERSIAN_FILE_NAME);
+    let total = TINYASR_PERSIAN_ARCHIVE_SIZE;
+    if file_matches(
+        &dest,
+        TINYASR_PERSIAN_FILE_SIZE,
+        Some(TINYASR_PERSIAN_FILE_SHA256),
+    )? {
+        eprintln!("{TINYASR_PERSIAN_FILE_NAME}: already present");
+        download_vad()?;
+        progress(total, total);
+        return Ok(());
+    }
+    let url =
+        format!("{TINYASR_PERSIAN_URL}/{TINYASR_PERSIAN_REVISION}/{TINYASR_PERSIAN_REMOTE_PATH}");
+    let archive_path = dir.join(format!("{TINYASR_PERSIAN_ARCHIVE_NAME}.download"));
+    eprintln!(
+        "Downloading TinyASR Persian ({})…",
+        mb(TINYASR_PERSIAN_ARCHIVE_SIZE)
+    );
+    let mut report = |file_bytes: u64| progress(file_bytes, total);
+    download_file_report(
+        &url,
+        TINYASR_PERSIAN_ARCHIVE_NAME,
+        &archive_path,
+        Some(&mut report),
+    )
+    .with_context(|| format!("Downloading {TINYASR_PERSIAN_ARCHIVE_NAME} from {url} failed"))?;
+    verify_file(
+        &archive_path,
+        TINYASR_PERSIAN_ARCHIVE_NAME,
+        TINYASR_PERSIAN_ARCHIVE_SIZE,
+        TINYASR_PERSIAN_ARCHIVE_SHA256,
+    )
+    .with_context(|| format!("Downloading {TINYASR_PERSIAN_ARCHIVE_NAME} from {url} failed"))?;
+    unpack_gzip_file(&archive_path, &dest)
+        .with_context(|| format!("Unpacking {TINYASR_PERSIAN_ARCHIVE_NAME} failed"))?;
+    if let Err(err) = fs::remove_file(&archive_path) {
+        eprintln!(
+            "warning: could not delete {}: {err}",
+            archive_path.display()
+        );
+    }
+    verify_file(
+        &dest,
+        TINYASR_PERSIAN_FILE_NAME,
+        TINYASR_PERSIAN_FILE_SIZE,
+        TINYASR_PERSIAN_FILE_SHA256,
+    )
+    .with_context(|| format!("Unpacking {TINYASR_PERSIAN_ARCHIVE_NAME} failed"))?;
+    download_vad()?;
+    progress(total, total);
+    Ok(())
+}
+
+/// Decompress a `.gz` file atomically to `dest` via a sibling `.part` file.
+fn unpack_gzip_file(archive_path: &Path, dest: &Path) -> anyhow::Result<()> {
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model")
+    ));
+    let result = (|| -> anyhow::Result<()> {
+        let input = fs::File::open(archive_path)
+            .with_context(|| format!("Could not read {}", archive_path.display()))?;
+        let mut decoder = flate2::read::GzDecoder::new(input);
+        let mut out = fs::File::create(&part)
+            .with_context(|| format!("Could not write {}", part.display()))?;
+        std::io::copy(&mut decoder, &mut out)
+            .with_context(|| format!("Could not decompress {}", archive_path.display()))?;
+        out.flush()
+            .with_context(|| format!("Could not flush {}", part.display()))?;
+        drop(out);
+        #[cfg(target_os = "windows")]
+        if dest.exists() {
+            fs::remove_file(dest)
+                .with_context(|| format!("Could not remove {}", dest.display()))?;
+        }
+        fs::rename(&part, dest)
+            .with_context(|| format!("Could not move {} to {}", part.display(), dest.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        remove_part(&part);
+    }
+    result
 }
 
 /// Download Whisper Tiny English plus the voice detector Pauses needs, without
@@ -1388,6 +1555,7 @@ pub(crate) fn download_size(engine: &str) -> u64 {
         "fluid" => FLUID_FILES.iter().map(|(_, size)| size).sum(),
         "fluid-pro" => FLUID_PRO_FILES.iter().map(|(_, size)| size).sum(),
         "persian-nano" => pinned_size(&PERSIAN_NANO),
+        "tinyasr-persian" => TINYASR_PERSIAN_ARCHIVE_SIZE,
         "buzz-english" => pinned_size(&BUZZ_ENGLISH),
         "buzz-persian" => pinned_size(&BUZZ_PERSIAN),
         "nemotron" => LIVE_FILES.iter().map(|(_, size)| size).sum(),

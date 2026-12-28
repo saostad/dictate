@@ -88,6 +88,7 @@ pub(crate) enum ModelChoice {
     Nemotron,
     Moonshine,
     FluidPro,
+    TinyAsrPersian,
     PersianNano,
     BuzzEnglish,
     BuzzPersian,
@@ -95,7 +96,7 @@ pub(crate) enum ModelChoice {
 }
 impl ModelChoice {
     /// Every model, in menu order (grouped by language).
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Parakeet,
         Self::Fluid,
         Self::Whisper,
@@ -103,6 +104,7 @@ impl ModelChoice {
         Self::Moonshine,
         Self::FluidPro,
         Self::BuzzEnglish,
+        Self::TinyAsrPersian,
         Self::PersianNano,
         Self::BuzzPersian,
         Self::AvazNevis,
@@ -115,6 +117,7 @@ impl ModelChoice {
             Self::Whisper => "whisper",
             Self::Nemotron => "nemotron",
             Self::Moonshine => "moonshine",
+            Self::TinyAsrPersian => "tinyasr-persian",
             Self::PersianNano => "persian-nano",
             Self::BuzzEnglish => "buzz-english",
             Self::BuzzPersian => "buzz-persian",
@@ -129,6 +132,7 @@ impl ModelChoice {
             Self::Whisper => SpeechModel::Whisper.display_name(),
             Self::Nemotron => "Nemotron Streaming",
             Self::Moonshine => "Moonshine Tiny Streaming",
+            Self::TinyAsrPersian => SpeechModel::TinyAsrPersian.display_name(),
             Self::PersianNano => SpeechModel::PersianNano.display_name(),
             Self::BuzzEnglish => SpeechModel::BuzzEnglish.display_name(),
             Self::BuzzPersian => SpeechModel::BuzzPersian.display_name(),
@@ -137,7 +141,9 @@ impl ModelChoice {
     }
     pub(crate) const fn language(self) -> Language {
         match self {
-            Self::PersianNano | Self::BuzzPersian | Self::AvazNevis => Language::Persian,
+            Self::TinyAsrPersian | Self::PersianNano | Self::BuzzPersian | Self::AvazNevis => {
+                Language::Persian
+            }
             _ => Language::English,
         }
     }
@@ -150,6 +156,7 @@ impl ModelChoice {
             Self::Nemotron => "900 MB",
             Self::Moonshine => "62 MB including runtime",
             Self::FluidPro => "801 MB",
+            Self::TinyAsrPersian => "34 MB",
             Self::PersianNano => "660 MB",
             Self::BuzzEnglish | Self::BuzzPersian => "1.65 GB",
             Self::AvazNevis => "Karaoke",
@@ -170,6 +177,7 @@ impl ModelChoice {
             "whisper" => Some(Self::Whisper),
             "nemotron" => Some(Self::Nemotron),
             "moonshine" => Some(Self::Moonshine),
+            "tinyasr-persian" => Some(Self::TinyAsrPersian),
             "persian-nano" => Some(Self::PersianNano),
             "buzz-english" => Some(Self::BuzzEnglish),
             "buzz-persian" => Some(Self::BuzzPersian),
@@ -183,6 +191,7 @@ impl ModelChoice {
             Self::Fluid => Some(SpeechModel::Fluid),
             Self::FluidPro => Some(SpeechModel::FluidPro),
             Self::Whisper => Some(SpeechModel::Whisper),
+            Self::TinyAsrPersian => Some(SpeechModel::TinyAsrPersian),
             Self::PersianNano => Some(SpeechModel::PersianNano),
             Self::BuzzEnglish => Some(SpeechModel::BuzzEnglish),
             Self::BuzzPersian => Some(SpeechModel::BuzzPersian),
@@ -191,6 +200,9 @@ impl ModelChoice {
         }
     }
     pub(crate) const fn supports(self, mode: DictationMode) -> bool {
+        if matches!(self, Self::TinyAsrPersian) {
+            return true;
+        }
         matches!(
             (self.batch_model().is_some(), mode),
             (true, DictationMode::Whole | DictationMode::Pauses) | (false, DictationMode::Live)
@@ -243,8 +255,8 @@ impl ModeModels {
     }
 }
 
-/// The Persian shortcut's own mode and models. Persian has no Live model, so
-/// only Whole and Pauses are offered.
+/// The Persian shortcut's own mode and models. TinyASR Persian supports Whole,
+/// Pauses and Live; the other Persian models support Whole and Pauses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersianProfile {
     pub mode: DictationMode,
@@ -252,6 +264,8 @@ pub(crate) struct PersianProfile {
     pub whole: ModelChoice,
     /// The Persian model last used in Type at pauses.
     pub pauses: ModelChoice,
+    /// The Persian model last used in Live mode.
+    pub live: ModelChoice,
     /// The Persian shortcut, or [`crate::hotkey::SHORTCUT_OFF`].
     pub hotkey: String,
 }
@@ -259,19 +273,20 @@ impl Default for PersianProfile {
     fn default() -> Self {
         Self {
             mode: DictationMode::Whole,
-            whole: ModelChoice::PersianNano,
-            pauses: ModelChoice::PersianNano,
+            whole: ModelChoice::TinyAsrPersian,
+            pauses: ModelChoice::TinyAsrPersian,
+            live: ModelChoice::TinyAsrPersian,
             hotkey: crate::hotkey::default_persian_hotkey().to_string(),
         }
     }
 }
 impl PersianProfile {
-    /// The model remembered for `mode`; `None` for a mode Persian lacks.
+    /// The model remembered for `mode`.
     pub(crate) const fn model_for(&self, mode: DictationMode) -> Option<ModelChoice> {
         match mode {
             DictationMode::Whole => Some(self.whole),
             DictationMode::Pauses => Some(self.pauses),
-            DictationMode::Live => None,
+            DictationMode::Live => Some(self.live),
         }
     }
     /// The current Persian mode and model.
@@ -286,7 +301,7 @@ impl PersianProfile {
     pub(crate) fn for_mode(&self, mode: DictationMode) -> Result<Selection, String> {
         let model = self.model_for(mode).ok_or_else(|| {
             format!(
-                "Persian has no {} model; choose Whole recording or Type at pauses",
+                "Persian has no {} model; choose Whole recording, Type at pauses or Live",
                 mode.display_name()
             )
         })?;
@@ -298,7 +313,7 @@ impl PersianProfile {
         match selection.mode {
             DictationMode::Whole => self.whole = selection.model,
             DictationMode::Pauses => self.pauses = selection.model,
-            DictationMode::Live => unreachable!("validated: Persian has no Live model"),
+            DictationMode::Live => self.live = selection.model,
         }
         self.mode = selection.mode;
         Ok(())
@@ -410,6 +425,7 @@ impl Selection {
                 SpeechModel::Fluid => ModelChoice::Fluid,
                 SpeechModel::FluidPro => ModelChoice::FluidPro,
                 SpeechModel::Whisper => ModelChoice::Whisper,
+                SpeechModel::TinyAsrPersian => ModelChoice::TinyAsrPersian,
                 SpeechModel::PersianNano => ModelChoice::PersianNano,
                 SpeechModel::BuzzEnglish => ModelChoice::BuzzEnglish,
                 SpeechModel::BuzzPersian => ModelChoice::BuzzPersian,
@@ -466,6 +482,7 @@ mod tests {
             ModelChoice::Whisper,
             ModelChoice::Nemotron,
             ModelChoice::Moonshine,
+            ModelChoice::TinyAsrPersian,
             ModelChoice::PersianNano,
             ModelChoice::BuzzEnglish,
             ModelChoice::BuzzPersian,
@@ -575,5 +592,27 @@ mod tests {
             current.with_model(ModelChoice::Parakeet).mode,
             DictationMode::Pauses
         );
+    }
+
+    #[test]
+    fn tinyasr_persian_supports_whole_pauses_and_live() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.persian.whole, ModelChoice::TinyAsrPersian);
+        assert_eq!(settings.persian.pauses, ModelChoice::TinyAsrPersian);
+        assert_eq!(settings.persian.live, ModelChoice::TinyAsrPersian);
+        assert!(Language::Persian.supports(DictationMode::Live));
+        for mode in DictationMode::ALL {
+            let sel = Selection::for_language(Language::Persian, mode, ModelChoice::TinyAsrPersian)
+                .unwrap();
+            sel.apply(&mut settings);
+            assert_eq!(settings.persian.selection(), sel);
+        }
+        // Switching from Persian Live to Persian Nano falls back to Whole.
+        let nano = settings
+            .persian
+            .selection()
+            .with_model(ModelChoice::PersianNano);
+        assert_eq!(nano.mode, DictationMode::Whole);
+        assert_eq!(nano.model, ModelChoice::PersianNano);
     }
 }

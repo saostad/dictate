@@ -27,7 +27,8 @@ impl<'a> Options<'a> {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fluid" | "--fluid-pro" | "--whisper" | "--live" | "--moonshine"
-                | "--persian-nano" | "--buzz-english" | "--buzz-persian" | "--avaznevis" => {
+                | "--tinyasr-persian" | "--persian-nano" | "--buzz-english" | "--buzz-persian"
+                | "--avaznevis" => {
                     if options.engine.replace(arg.as_str()).is_some() {
                         return Err(bad());
                     }
@@ -181,6 +182,10 @@ impl Engine {
             "whisper" => Self::Batch(
                 asr::Asr::load_whisper(&model::whisper_model_dir_checked()?)?,
                 false,
+            ),
+            "tinyasr-persian" => Self::Batch(
+                asr::Asr::load_tinyasr_persian(&model::tinyasr_persian_model_dir_checked()?)?,
+                true,
             ),
             "persian-nano" => Self::Batch(
                 asr::Asr::load_cohere(&model::persian_nano_load_dir()?)?,

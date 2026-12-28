@@ -1,9 +1,20 @@
 # Third-party models, runtimes and licenses
 
-Dictate's own code is MIT (see `LICENSE`). The following are separate works,
-downloaded at runtime or compiled in; they are not relicensed by Dictate.
+Dictate's own source code is MIT-licensed; because the binary statically links
+`tinyasr` (GPL-3.0-or-later), distributed binaries of Dictate are licensed
+under the GNU General Public License v3.0 or later (see `LICENSE`). The
+following are separate works, downloaded at runtime or compiled in; they are
+not relicensed by Dictate.
 
 ## Bundled in the binary
+
+### tinyasr
+
+- Project: <https://github.com/dkaraush/tinyasr>
+- Version: 0.1.0 (crates.io)
+- License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+- Pure Rust on-device speech recognition engine (Zipformer / Zapformer INT4 +
+  Silero VAD). Statically linked into Dictate for Persian speech recognition.
 
 ### whisper.cpp / whisper-rs
 
@@ -65,6 +76,19 @@ MIT-licensed whisper.cpp above).
 - Attribution: Fluid Speech Pro by FluidVoice. Built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra.
 - License: CC BY 4.0. [Upstream license](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/blob/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581/LICENSE) and [notice](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/blob/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581/NOTICE).
 - [Pinned export](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/tree/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581) downloads with `dictate download --fluid-pro`.
+
+### TinyASR Persian (Telegram Zapformer INT4)
+
+- Project: <https://huggingface.co/TelegramMessenger/TinyASR>
+- Pinned revision: `7a22af6ecb5b28aab96afb92be6b528b079a4d7d`
+- File: `models/fa.tzf.gz` (35,815,690 bytes, SHA-256
+  `88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f`), unpacked
+  to `fa.tzf` (40,114,515 bytes, SHA-256
+  `a80a02ad9ebf8d07b44ab748f7117a76406dab060b4db24d919095e4aab18d8e`).
+- License: GNU General Public License v3.0 or later (GPL-3.0-or-later).
+  Trained primarily on YODAS v3 (ESPnet, CC BY 3.0).
+- Downloads with `dictate download --tinyasr-persian` (reuses the shared Silero
+  VAD v6 file).
 
 ### Persian Nano (Cohere Transcribe 2.0 Nano fine-tune)
 

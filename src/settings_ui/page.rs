@@ -42,12 +42,12 @@ pub(crate) const MODE_OPTIONS: [(Mode, &str, &str); 3] = [
     (
         Mode::Live,
         "Live",
-        "Text appears while you speak; requires Nemotron or Moonshine.",
+        "Text appears while you speak; uses Nemotron/Moonshine (English) or TinyASR Persian (Persian).",
     ),
 ];
 
 /// All speech models offered on the page, with a radio label and choice guidance.
-pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
+pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 11] = [
     (
         SpeechModel::Parakeet,
         SpeechModel::Parakeet.display_name(),
@@ -84,9 +84,14 @@ pub(crate) const SPEECH_MODEL_OPTIONS: [(SpeechModel, &str, &str); 10] = [
         "Whisper-large-v3 tuned for English; often lowercase without punctuation, large download and slow on CPUs.",
     ),
     (
+        SpeechModel::TinyAsrPersian,
+        SpeechModel::TinyAsrPersian.display_name(),
+        "Recommended for Persian (Farsi): fast on CPU, punctuation and half-spaces; supports Whole, Pauses and Live.",
+    ),
+    (
         SpeechModel::PersianNano,
         SpeechModel::PersianNano.display_name(),
-        "Recommended for Persian (Farsi): the fastest and smallest Persian model.",
+        "Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi); good on formal read speech.",
     ),
     (
         SpeechModel::BuzzPersian,
@@ -678,9 +683,6 @@ fn mode_section(
         if language == Language::English {
             explain(ui, explanation);
         }
-    }
-    if language == Language::Persian {
-        explain(ui, "Persian has no Live model yet.");
     }
     explain(
         ui,
@@ -1635,7 +1637,7 @@ mod tests {
         assert_eq!(MODE_OPTIONS[2].1, "Live");
         assert_eq!(
             MODE_OPTIONS[2].2,
-            "Text appears while you speak; requires Nemotron or Moonshine."
+            "Text appears while you speak; uses Nemotron/Moonshine (English) or TinyASR Persian (Persian)."
         );
     }
 
@@ -1767,6 +1769,7 @@ mod tests {
         assert_eq!(
             models,
             [
+                "TinyASR Persian (~34 MB)",
                 "Persian Nano (Cohere Transcribe) (~660 MB)",
                 "BuzzASR Persian (~1.65 GB)",
                 "AvazNevis (Karaoke)"
@@ -1798,6 +1801,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
+                PageAction::SelectSpeechModel(SpeechModel::PersianNano),
                 PageAction::SelectSpeechModel(SpeechModel::BuzzPersian),
                 PageAction::SelectSpeechModel(SpeechModel::AvazNevis)
             ]
@@ -1805,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn persian_mode_section_has_no_live_choice() {
+    fn persian_mode_section_offers_live_choice() {
         let settings = Settings::default();
         let dictionary = Default::default();
         let view = idle_view(&settings, &dictionary);
@@ -1824,7 +1828,7 @@ mod tests {
             .collect();
         assert!(labels.iter().any(|label| label == "Whole recording"));
         assert!(labels.iter().any(|label| label == "Type at pauses"));
-        assert!(!labels.iter().any(|label| label == "Live"), "{labels:?}");
+        assert!(labels.iter().any(|label| label == "Live"), "{labels:?}");
     }
 
     #[test]
@@ -1881,6 +1885,7 @@ mod tests {
                 SpeechModel::Moonshine,
                 SpeechModel::FluidPro,
                 SpeechModel::BuzzEnglish,
+                SpeechModel::TinyAsrPersian,
                 SpeechModel::PersianNano,
                 SpeechModel::BuzzPersian,
                 SpeechModel::AvazNevis,

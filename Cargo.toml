@@ -3,7 +3,7 @@ name = "dictate"
 version = "0.21.0"
 description = "Superwhisper-like voice typing in pure Rust"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/saostad/dictate"
 
 [profile.release]
@@ -39,6 +39,7 @@ tempfile = "3.27.0"
 serde_json = "1.0.154"
 sha2 = "0.10.9"
 tar = "0.4.46"
+tinyasr = "0.1.0"
 tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] }
 ureq = "3.4.2"
 whisper-rs = { version = "0.16.0", features = ["raw-api"] }

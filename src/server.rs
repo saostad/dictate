@@ -66,7 +66,7 @@ struct Model {
 impl Model {
     fn language(&self) -> &'static str {
         match self.engine {
-            "avaznevis" | "persian-nano" | "buzz-persian" => "fa",
+            "avaznevis" | "tinyasr-persian" | "persian-nano" | "buzz-persian" => "fa",
             _ => "en",
         }
     }
@@ -101,6 +101,12 @@ const MODELS: &[Model] = &[
         engine: "fluid-pro",
         label: "Fluid Speech Pro",
         flag: " --fluid-pro",
+    },
+    Model {
+        id: "tinyasr-persian",
+        engine: "tinyasr-persian",
+        label: "TinyASR Persian",
+        flag: " --tinyasr-persian",
     },
     Model {
         id: "cohere-transcribe-2.0-nano-fa",
@@ -141,6 +147,7 @@ fn installed(m: &Model) -> bool {
         "whisper" => whisper_model_dir_checked(),
         "fluid" => fluid_model_dir_checked(),
         "fluid-pro" => fluid_pro_model_dir_checked(),
+        "tinyasr-persian" => tinyasr_persian_model_dir_checked(),
         "persian-nano" => persian_nano_model_dir_checked(),
         "buzz-english" => buzz_english_model_dir_checked(),
         "buzz-persian" => buzz_persian_model_dir_checked(),
@@ -160,6 +167,7 @@ fn model_dir(m: &Model) -> anyhow::Result<std::path::PathBuf> {
         "whisper" => whisper_model_dir(),
         "fluid" => fluid_model_dir(),
         "fluid-pro" => fluid_pro_model_dir(),
+        "tinyasr-persian" => tinyasr_persian_model_dir(),
         "persian-nano" => persian_nano_model_dir(),
         "buzz-english" => buzz_english_model_dir(),
         "buzz-persian" => buzz_persian_model_dir(),

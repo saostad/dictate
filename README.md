@@ -3,12 +3,14 @@
 Superwhisper-like voice typing in Rust: press a hotkey, speak, release,
 and the text is typed into the focused input. No Tauri, webview or Electron.
 
-Choose from nine local speech models: **Parakeet TDT 0.6B v2**, **Fluid
-Speech Mini**, **Fluid Speech Pro**, **Whisper Tiny English**,
-**Persian Nano** (Cohere Transcribe 2.0 Nano fine-tuned for Persian/Farsi),
-**BuzzASR English** and **BuzzASR Persian** (Whisper-large-v3 fine-tunes),
-**Nemotron** for Live mode, and **Moonshine Tiny Streaming** for
-phrase-by-phrase dictation (Linux only).
+Choose from local speech models for English and Persian: **Parakeet TDT 0.6B v2**,
+**Fluid Speech Mini**, **Fluid Speech Pro**, **Whisper Tiny English**,
+**TinyASR Persian** (Telegram Zapformer INT4, ~34 MB, supports Whole, Pauses
+and Live), **Persian Nano** (Cohere Transcribe 2.0 Nano fine-tuned for
+Persian/Farsi), **BuzzASR English** and **BuzzASR Persian** (Whisper-large-v3
+fine-tunes), **AvazNevis** (shared local Karaoke model), **Nemotron** for
+English Live mode, and **Moonshine Tiny Streaming** for phrase-by-phrase
+English dictation (Linux only).
 Settings explains which to choose for speed, accuracy, or a weaker computer.
 After the models are downloaded, transcription runs entirely on your machine;
 audio and text are not sent to a remote inference service.
@@ -160,16 +162,18 @@ dictate --help                   # also -h or help
 dictate transcribe --help         # every command accepts --help or -h
 dictate download                  # default NVIDIA Parakeet model
 dictate download --fluid          # Parakeet + optional Fluid Speech Mini
-dictate download --fluid-pro      # Fluid Speech Pro INT8 + pause detector
-dictate download --persian-nano   # Persian Nano (Cohere Transcribe) + pause detector
-dictate download --buzz-english   # BuzzASR English (Whisper-large-v3) + pause detector
-dictate download --buzz-persian   # BuzzASR Persian (Whisper-large-v3) + pause detector
-dictate download --live           # Parakeet + optional Nemotron streaming model
-dictate download --whisper        # optional Whisper Tiny English
-dictate download --moonshine      # optional Moonshine streaming runtime/model
+dictate download --fluid-pro        # Fluid Speech Pro INT8 + pause detector
+dictate download --tinyasr-persian  # TinyASR Persian (~34 MB, Whole/Pauses/Live) + pause detector
+dictate download --persian-nano     # Persian Nano (Cohere Transcribe) + pause detector
+dictate download --buzz-english     # BuzzASR English (Whisper-large-v3) + pause detector
+dictate download --buzz-persian     # BuzzASR Persian (Whisper-large-v3) + pause detector
+dictate download --live             # Parakeet + optional Nemotron streaming model
+dictate download --whisper          # optional Whisper Tiny English
+dictate download --moonshine        # optional Moonshine streaming runtime/model
 dictate transcribe x.wav
 dictate transcribe --fluid x.wav
 dictate transcribe --fluid-pro x.wav
+dictate transcribe --tinyasr-persian x.wav
 dictate transcribe --persian-nano x.wav
 dictate transcribe --buzz-english x.wav
 dictate transcribe --buzz-persian x.wav
@@ -190,7 +194,7 @@ launches print usage to stderr and exit 2 (launching the macOS app runs the daem
 
 `download --whisper` fetches Whisper and the pause detector without Parakeet;
 `download --moonshine` fetches its own model and runtime without Parakeet.
-Like Whisper, `download --fluid-pro`, `--persian-nano`,
+Like Whisper, `download --fluid-pro`, `--tinyasr-persian`, `--persian-nano`,
 `--buzz-english` and `--buzz-persian` fetch their model and the pause detector.
 The `--fluid` and `--live` download commands also fetch the default Parakeet
 model and pause detector if missing. Downloads need a network connection;
@@ -330,8 +334,8 @@ Mode and model are chosen together, per language: the **English** and
 language supports, with the models for that mode under it and their
 approximate download sizes. The language's current mode is marked with ✓ and
 its model is checked. A model that works in several modes appears under each
-of them. Persian has no Live model, so its submenu offers Whole recording and
-Type at pauses.
+of them. Persian offers Whole recording, Type at pauses, and Live (via TinyASR
+Persian).
 Without a tray host the daemon logs `dictate: no tray icon` once and keeps
 running headless.
 

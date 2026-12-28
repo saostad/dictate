@@ -826,6 +826,10 @@ mod tests {
             vec![
                 MenuEntry::Heading(DictationMode::Whole),
                 MenuEntry::Choice(
+                    Selection::new(DictationMode::Whole, ModelChoice::TinyAsrPersian).unwrap(),
+                    "    TinyASR Persian (~34 MB)".to_string()
+                ),
+                MenuEntry::Choice(
                     Selection::new(DictationMode::Whole, ModelChoice::PersianNano).unwrap(),
                     "    Persian Nano (Cohere Transcribe) (~660 MB)".to_string()
                 ),
@@ -840,6 +844,10 @@ mod tests {
                 MenuEntry::Separator,
                 MenuEntry::Heading(DictationMode::Pauses),
                 MenuEntry::Choice(
+                    Selection::new(DictationMode::Pauses, ModelChoice::TinyAsrPersian).unwrap(),
+                    "    TinyASR Persian (~34 MB)".to_string()
+                ),
+                MenuEntry::Choice(
                     Selection::new(DictationMode::Pauses, ModelChoice::PersianNano).unwrap(),
                     "    Persian Nano (Cohere Transcribe) (~660 MB)".to_string()
                 ),
@@ -850,6 +858,12 @@ mod tests {
                 MenuEntry::Choice(
                     Selection::new(DictationMode::Pauses, ModelChoice::AvazNevis).unwrap(),
                     "    AvazNevis (Karaoke)".to_string()
+                ),
+                MenuEntry::Separator,
+                MenuEntry::Heading(DictationMode::Live),
+                MenuEntry::Choice(
+                    Selection::new(DictationMode::Live, ModelChoice::TinyAsrPersian).unwrap(),
+                    "    TinyASR Persian (~34 MB)".to_string()
                 ),
             ]
         );

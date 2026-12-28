@@ -182,6 +182,17 @@ pub(crate) enum Job {
         total_seconds: f32,
         stop_time: Instant,
     },
+    /// Begin a Persian Live (TinyASR) recording: opens a streaming `Session`
+    /// paced by a real monotonic clock on the resident TinyASR model.
+    TinyAsrStart,
+    /// 16 kHz audio for Persian Live dictation with TinyASR.
+    TinyAsrChunk(Vec<f32>),
+    /// End of a Persian Live (TinyASR) recording: flushes the session, types
+    /// any final text, then acks `WorkerDone`.
+    TinyAsrEnd {
+        total_seconds: f32,
+        stop_time: Instant,
+    },
     /// Discard a pauses/Live/Moonshine recording; already-typed text stays.
     Cancel,
     /// Swap in a freshly loaded Whole/Pauses speech model (a Settings-page
@@ -226,6 +237,9 @@ impl std::fmt::Debug for Job {
             Job::MoonshineStart => "MoonshineStart",
             Job::MoonshineChunk(_) => "MoonshineChunk",
             Job::MoonshineEnd { .. } => "MoonshineEnd",
+            Job::TinyAsrStart => "TinyAsrStart",
+            Job::TinyAsrChunk(_) => "TinyAsrChunk",
+            Job::TinyAsrEnd { .. } => "TinyAsrEnd",
             Job::Cancel => "Cancel",
             Job::SwapAsr(_) => "SwapAsr",
             Job::SwapLive(_) => "SwapLive",
@@ -260,6 +274,10 @@ enum FeederSession {
         thread: Option<std::thread::JoinHandle<()>>,
     },
     Moonshine {
+        control_tx: mpsc::Sender<FeederCmd>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    },
+    TinyAsr {
         control_tx: mpsc::Sender<FeederCmd>,
         thread: Option<std::thread::JoinHandle<()>>,
     },
@@ -2259,7 +2277,12 @@ impl DaemonApp {
 
     /// Load the selected engine off-thread, then ask the worker to swap it in.
     fn begin_switch(&mut self, target: SwitchTarget) {
-        let download_first = switch_needs_download(target, self.loaded_asr_model);
+        let loaded = if target.language() == crate::config::Language::Persian {
+            self.loaded_persian_model
+        } else {
+            self.loaded_asr_model
+        };
+        let download_first = switch_needs_download(target, loaded);
         lock_progress(&self.switch_progress).percent = 0;
         self.mode_switch = Some(ModelSwitch {
             target,
@@ -3152,14 +3175,18 @@ impl DaemonApp {
                     dlog!("error: Could not tell the worker which language is recording");
                 }
                 self.reload_if_unloaded();
-                match self.current_mode() {
-                    crate::config::Mode::Pauses => self.start_pauses_feeder(&started),
-                    crate::config::Mode::Live => self.start_live_feeder(&started),
-                    crate::config::Mode::Moonshine => {
+                match (self.active_language, self.current_mode()) {
+                    (_, crate::config::Mode::Pauses) => self.start_pauses_feeder(&started),
+                    (crate::config::Language::Persian, crate::config::Mode::Live) => {
+                        self.begin_tinyasr_recording();
+                        self.start_tinyasr_feeder(&started);
+                    }
+                    (_, crate::config::Mode::Live) => self.start_live_feeder(&started),
+                    (_, crate::config::Mode::Moonshine) => {
                         self.begin_moonshine_recording();
                         self.start_moonshine_feeder(&started);
                     }
-                    crate::config::Mode::Whole => {}
+                    (_, crate::config::Mode::Whole) => {}
                 }
                 self.recorder = Some(started);
                 self.state = new_state;
@@ -3233,6 +3260,29 @@ impl DaemonApp {
             moonshine_feeder_loop(buffer, sample_rate, control_rx, to_worker)
         });
         self.feeder = Some(FeederSession::Moonshine {
+            control_tx,
+            thread: Some(thread),
+        });
+    }
+
+    /// Tell the worker a new TinyASR Persian Live recording is starting.
+    fn begin_tinyasr_recording(&self) {
+        if self.to_worker.send(Job::TinyAsrStart).is_err() {
+            dlog!("error: Could not tell the worker that a TinyASR live recording started");
+        }
+    }
+
+    /// Spawn the TinyASR Persian Live feeder (16 kHz audio; TinyASR runs its
+    /// own internal Silero VAD and end-of-turn head).
+    fn start_tinyasr_feeder(&mut self, started: &crate::mic::Recorder) {
+        let buffer = started.buffer_handle();
+        let sample_rate = started.sample_rate();
+        let (control_tx, control_rx) = mpsc::channel::<FeederCmd>();
+        let to_worker = self.to_worker.clone();
+        let thread = std::thread::spawn(move || {
+            tinyasr_feeder_loop(buffer, sample_rate, control_rx, to_worker)
+        });
+        self.feeder = Some(FeederSession::TinyAsr {
             control_tx,
             thread: Some(thread),
         });
@@ -3391,6 +3441,20 @@ impl DaemonApp {
                     && handle.join().is_err()
                 {
                     dlog!("error: the Moonshine feeder thread panicked");
+                }
+                if !signalled && self.to_worker.send(Job::Cancel).is_err() {
+                    // The worker is gone; `handle_command` reports that itself.
+                }
+            }
+            FeederSession::TinyAsr {
+                control_tx,
+                mut thread,
+            } => {
+                let signalled = control_tx.send(cmd).is_ok();
+                if let Some(handle) = thread.take()
+                    && handle.join().is_err()
+                {
+                    dlog!("error: the TinyASR live feeder thread panicked");
                 }
                 if !signalled && self.to_worker.send(Job::Cancel).is_err() {
                     // The worker is gone; `handle_command` reports that itself.
@@ -3693,6 +3757,9 @@ fn model_download_name(target: SwitchTarget) -> &'static str {
 /// stands in while its update downloads counts).
 fn persian_files_ready(model: crate::config::SpeechModel) -> bool {
     match model {
+        crate::config::SpeechModel::TinyAsrPersian => {
+            crate::model::tinyasr_persian_model_dir_checked().is_ok()
+        }
         crate::config::SpeechModel::PersianNano => {
             crate::model::persian_nano_model_dir_checked().is_ok()
                 || crate::model::persian_nano_update_pending()
@@ -3715,6 +3782,7 @@ fn switch_needs_download(target: SwitchTarget, loaded: Option<crate::config::Spe
         ModelChoice::Whisper => crate::model::whisper_model_dir_checked().is_err(),
         ModelChoice::Nemotron => crate::model::live_model_dir_checked().is_err(),
         ModelChoice::Moonshine => crate::model::check_moonshine_ready().is_err(),
+        ModelChoice::TinyAsrPersian => crate::model::tinyasr_persian_model_dir_checked().is_err(),
         ModelChoice::PersianNano => {
             crate::model::persian_nano_model_dir_checked().is_err()
                 && !(loaded == Some(SpeechModel::PersianNano)
@@ -3817,6 +3885,9 @@ fn download_for_switch(
         }
         ModelChoice::Whisper => {
             crate::model::download_whisper_files_with_progress(&mut on_progress)
+        }
+        ModelChoice::TinyAsrPersian => {
+            crate::model::download_tinyasr_persian_files_with_progress(&mut on_progress)
         }
         ModelChoice::PersianNano => {
             crate::model::download_persian_nano_files_with_progress(&mut on_progress)
@@ -4299,6 +4370,102 @@ fn send_moonshine_chunk(to_worker: &mpsc::Sender<Job>, samples_16k: Vec<f32>) {
         return;
     }
     if to_worker.send(Job::MoonshineChunk(samples_16k)).is_err() {
+        // The worker is gone; the event loop reports that itself.
+    }
+}
+
+/// TinyASR Persian Live feeder thread: wakes every 100 ms, resamples new
+/// device-rate audio to 16 kHz and forwards chunks to the worker's live
+/// `tinyasr::Session`. On `Stop` sends the tail + `TinyAsrEnd`; on `Cancel`
+/// sends `Cancel`.
+fn tinyasr_feeder_loop(
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    sample_rate: u32,
+    control_rx: mpsc::Receiver<FeederCmd>,
+    to_worker: mpsc::Sender<Job>,
+) {
+    let mut resampler = if sample_rate == crate::audio::TARGET_SAMPLE_RATE {
+        None
+    } else {
+        match crate::audio::StreamResampler::new(sample_rate) {
+            Ok(resampler) => Some(resampler),
+            Err(err) => {
+                feeder_failed(&to_worker, err);
+                return;
+            }
+        }
+    };
+    let mut total_device_samples: u64 = 0;
+    loop {
+        match control_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(FeederCmd::Stop) => {
+                let new = crate::mic::take_buffer(&buffer);
+                total_device_samples += new.len() as u64;
+                let tail = match push_live_audio(&mut resampler, &new) {
+                    Ok(tail) => tail,
+                    Err(err) => {
+                        feeder_failed(&to_worker, err);
+                        break;
+                    }
+                };
+                send_tinyasr_chunk(&to_worker, tail);
+                if let Some(resampler) = resampler.as_mut() {
+                    match resampler.finish() {
+                        Ok(flushed) => send_tinyasr_chunk(&to_worker, flushed),
+                        Err(err) => {
+                            feeder_failed(&to_worker, err);
+                            break;
+                        }
+                    }
+                }
+                let total_seconds = total_device_samples as f32 / sample_rate.max(1) as f32;
+                if to_worker
+                    .send(Job::TinyAsrEnd {
+                        total_seconds,
+                        stop_time: Instant::now(),
+                    })
+                    .is_err()
+                {
+                    // The worker is gone; the event loop reports that itself.
+                }
+                break;
+            }
+            Ok(FeederCmd::Cancel) => {
+                if to_worker.send(Job::Cancel).is_err() {
+                    // The worker is gone; the event loop reports that itself.
+                }
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let new = crate::mic::take_buffer(&buffer);
+                if new.is_empty() {
+                    continue;
+                }
+                total_device_samples += new.len() as u64;
+                match push_live_audio(&mut resampler, &new) {
+                    Ok(ready) => send_tinyasr_chunk(&to_worker, ready),
+                    Err(err) => {
+                        feeder_failed(&to_worker, err);
+                        break;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if to_worker.send(Job::Cancel).is_err() {
+                    // The worker is gone too.
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Queue 16 kHz audio for the TinyASR Persian Live session.
+fn send_tinyasr_chunk(to_worker: &mpsc::Sender<Job>, samples_16k: Vec<f32>) {
+    if samples_16k.is_empty() {
+        return;
+    }
+    if to_worker.send(Job::TinyAsrChunk(samples_16k)).is_err() {
         // The worker is gone; the event loop reports that itself.
     }
 }
@@ -4882,6 +5049,19 @@ fn transcribe_worker(
                     break;
                 }
             }
+            Job::TinyAsrStart => {
+                if run_tinyasr_live_session(&models, &mut queue, &rx, &mut typer, &proxy) {
+                    break;
+                }
+            }
+            Job::TinyAsrChunk(_) => {
+                // Stray audio after a failed or cancelled session start.
+            }
+            Job::TinyAsrEnd { .. } => {
+                if worker_done(&proxy) {
+                    break;
+                }
+            }
             Job::End {
                 total_seconds,
                 stop_time,
@@ -5195,6 +5375,118 @@ fn type_moonshine_text(
             live_type_failed(text, err);
         }
     }
+}
+
+/// Drive one TinyASR Persian Live streaming recording on the worker thread,
+/// borrowing the resident `models.persian` TinyASR model without copying or
+/// reloading it. Returns `true` if the event loop proxy closed and the worker
+/// should exit.
+fn run_tinyasr_live_session(
+    models: &WorkerModels,
+    queue: &mut std::collections::VecDeque<Job>,
+    rx: &mpsc::Receiver<Job>,
+    typer: &mut Result<crate::typer::Typer, anyhow::Error>,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> bool {
+    let mut session = match models.persian.as_ref().and_then(|asr| asr.tinyasr()) {
+        Some(model) => match model.start_session() {
+            Ok(session) => Some(session),
+            Err(err) => {
+                report_moonshine_failure(err);
+                None
+            }
+        },
+        None => {
+            report_moonshine_failure(anyhow::anyhow!(
+                "The TinyASR Persian speech model is not loaded; see the earlier error, or choose TinyASR Persian in Settings"
+            ));
+            None
+        }
+    };
+    let mut run = MoonshineRun::default();
+    if session.is_none() {
+        run.failed = true;
+    }
+    let mut deferred: Vec<Job> = Vec::new();
+    let should_exit = loop {
+        let job = if let Some(job) = queue.pop_front() {
+            job
+        } else {
+            match rx.recv() {
+                Ok(job) => job,
+                Err(_) => break true,
+            }
+        };
+        match job {
+            Job::TinyAsrChunk(samples) => {
+                if run.failed {
+                    continue;
+                }
+                let Some(active_session) = session.as_mut() else {
+                    continue;
+                };
+                let start = Instant::now();
+                let update = active_session.push(&samples);
+                run.chunks += 1;
+                run.total_ms += start.elapsed().as_millis();
+                if pop_cancel(queue, rx) {
+                    break proxy.send_event(UserEvent::WorkerDone).is_err();
+                }
+                if update.partial != run.last_partial {
+                    if let Some(partial) = update.partial.as_deref() {
+                        dlog!("tinyasr partial: {partial}");
+                    }
+                    run.last_partial = update.partial;
+                }
+                if !update.completed.is_empty() {
+                    type_moonshine_text(&update.completed, &mut run, typer.as_mut());
+                }
+            }
+            Job::TinyAsrEnd {
+                total_seconds,
+                stop_time,
+            } => {
+                if let Some(active_session) = session.take() {
+                    let start = Instant::now();
+                    let update = active_session.finish();
+                    run.total_ms += start.elapsed().as_millis();
+                    if pop_cancel(queue, rx) {
+                        break proxy.send_event(UserEvent::WorkerDone).is_err();
+                    }
+                    if !run.failed && !update.completed.is_empty() {
+                        type_moonshine_text(&update.completed, &mut run, typer.as_mut());
+                    }
+                }
+                let avg_ms = if run.chunks > 0 {
+                    run.total_ms / run.chunks as u128
+                } else {
+                    0
+                };
+                if run.typed_chars > 0 {
+                    dlog!(
+                        "tinyasr live: {} chunks, avg {} ms/chunk, typed {} chars, done {} ms after stop",
+                        run.chunks,
+                        avg_ms,
+                        run.typed_chars,
+                        stop_time.elapsed().as_millis()
+                    );
+                } else if !run.failed {
+                    report_empty_recording(total_seconds);
+                }
+                break proxy.send_event(UserEvent::WorkerDone).is_err();
+            }
+            Job::Cancel => {
+                break proxy.send_event(UserEvent::WorkerDone).is_err();
+            }
+            other => {
+                deferred.push(other);
+            }
+        }
+    };
+    for job in deferred.into_iter().rev() {
+        queue.push_front(job);
+    }
+    should_exit
 }
 
 /// Log + notify one Moonshine failure (never a silent loss).
