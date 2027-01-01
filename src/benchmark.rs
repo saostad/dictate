@@ -1007,9 +1007,11 @@ fn benchmark_asr(
             Asr::load_tinyasr_persian_with_threads(&dir, threads.effective.unwrap_or(1))?
         }
         Engine::PersianNano => Asr::load_cohere_with_threads(&dir, threads.effective.unwrap_or(1))?,
-        Engine::BuzzEnglish | Engine::BuzzPersian => {
-            Asr::load_buzz_with_threads(&dir, threads.effective.unwrap_or(1))?
-        }
+        Engine::BuzzEnglish | Engine::BuzzPersian => Asr::load_buzz_with_threads(
+            &dir,
+            threads.effective.unwrap_or(1),
+            matches!(options.engine, Engine::BuzzPersian),
+        )?,
         Engine::Whisper => Asr::load_whisper_with_threads(&dir, threads.effective.unwrap_or(1))?,
         _ => unreachable!("benchmark_asr only handles Whole/Pauses engines"),
     };

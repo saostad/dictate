@@ -1,8 +1,8 @@
-//! Offline Persian recognition. Karaoke owns the model, weights and vowel settings.
+//! Offline AvazNevis and shared Persian vowel analysis. Karaoke owns the local weights and settings.
 //! Keep one worker per loaded engine. No temporary recording or network listener.
 use crate::asr::Word;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, BufReader, Write},
@@ -113,7 +113,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start() -> Result<Self> {
+    fn start(vowels_only: bool) -> Result<Self> {
         let (root, python) = paths()?;
         let generation = root.join("karaoke").metadata()?.modified()?;
         let timeout = match env::var("DICTATE_AVAZNEVIS_TIMEOUT_SECONDS") {
@@ -138,6 +138,7 @@ impl Worker {
         let mut child = command
             .current_dir(&root)
             .args(["-c", include_str!("avaznevis_worker.py")])
+            .arg(if vowels_only { "vowels" } else { "recognize" })
             .env("PYTHONPATH", root)
             .env("PYTHONSAFEPATH", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -181,7 +182,12 @@ impl Worker {
         };
         let ready = worker.receive()?;
         ensure!(
-            ready["protocol"] == 2 && ready["model"] == MODEL,
+            ready["protocol"] == 3
+                && if vowels_only {
+                    ready["mode"] == "vowels"
+                } else {
+                    ready["model"] == MODEL
+                },
             "Update Karaoke to use AvazNevis."
         );
         Ok(worker)
@@ -214,11 +220,12 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Recognizer(Option<Worker>);
 
 impl Recognizer {
     pub(crate) fn load() -> Result<Self> {
-        Ok(Self(Some(Worker::start()?)))
+        Ok(Self(Some(Worker::start(false)?)))
     }
     pub(crate) fn transcribe(&mut self, samples: &[f32]) -> Result<Transcript> {
         self.review(samples, "", 0.)
@@ -236,11 +243,14 @@ impl Recognizer {
                 review: None,
             });
         }
-        let data = frame(samples, reference, context_secs)?;
+        decode(self.request(frame(samples, reference, context_secs)?, false)?)
+    }
+
+    fn request(&mut self, data: Vec<u8>, vowels_only: bool) -> Result<Value> {
         let generation = paths()?.0.join("karaoke").metadata()?.modified()?;
         let mut worker = match self.0.take() {
             Some(worker) if worker.generation == generation => worker,
-            _ => Worker::start()?,
+            _ => Worker::start(vowels_only)?,
         };
         worker
             .requests
@@ -250,7 +260,114 @@ impl Recognizer {
             .map_err(|_| anyhow::anyhow!("AvazNevis stopped. {SETUP}"))?;
         let reply = worker.receive()?;
         self.0 = Some(worker);
-        decode(reply)
+        Ok(reply)
+    }
+}
+
+pub(crate) const VOWEL_SETUP: &str = "Persian vowel analysis is unavailable. Enable Persian vowels in Karaoke and check the local audio runtime.";
+
+#[derive(Debug)]
+pub(crate) struct VowelUnavailable;
+impl std::fmt::Display for VowelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(VOWEL_SETUP)
+    }
+}
+
+/// The native recognizers supply all the words. This worker never runs AvazNevis.
+#[derive(Default)]
+pub(crate) struct Vowels {
+    engine: Recognizer,
+    pub(crate) unavailable: bool,
+}
+
+fn inserts_marks_only(original: &str, marked: &str) -> bool {
+    let mut source = original.chars().peekable();
+    for c in marked.chars() {
+        if source.peek() == Some(&c) {
+            source.next();
+        } else if !matches!(c, 'َ' | 'ِ' | 'ُ' | 'ْ') {
+            return false;
+        }
+    }
+    source.next().is_none()
+}
+
+impl Vowels {
+    fn run(
+        &mut self,
+        samples: &[f32],
+        parts: &mut [&mut String],
+        times: Option<&[(f32, f32)]>,
+        reference: &str,
+        context: f32,
+    ) -> Result<Option<Value>> {
+        let request = json!({"parts":parts,"times":times,"reference":reference});
+        let reply = self
+            .engine
+            .request(frame(samples, &request.to_string(), context)?, true)?;
+        let marked = reply["parts"].as_array().context(VOWEL_SETUP)?;
+        ensure!(
+            marked.len() == parts.len()
+                && parts
+                    .iter()
+                    .zip(marked)
+                    .all(|(a, b)| b.as_str().is_some_and(|s| inserts_marks_only(a, s))),
+            "Vowel processor changed the original transcript"
+        );
+        if !reference.is_empty() {
+            ensure!(reply["review"]["checks"].is_array(), "{VOWEL_SETUP}");
+        }
+        for (part, marked) in parts.iter_mut().zip(marked) {
+            let text = marked.as_str().expect("validated marked text");
+            if part.as_str() != text {
+                **part = text.to_owned();
+            }
+        }
+        Ok(reply.get("review").cloned())
+    }
+
+    pub(crate) fn warn(&mut self) {
+        if !self.unavailable {
+            eprintln!(
+                "warn: fallback: true, attempted=persian_vowels, reason=analysis_unavailable, taken=original_transcript. {VOWEL_SETUP}"
+            );
+            crate::notify::show(
+                crate::notify::Kind::Error,
+                "Dictate · Persian vowels",
+                "Showing the original transcription. Check Persian vowels and the local runtime in Karaoke.",
+            );
+        }
+        self.unavailable = true;
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        samples: &[f32],
+        parts: &mut [&mut String],
+        times: Option<&[(f32, f32)]>,
+        reference: &str,
+        context: f32,
+    ) -> Result<Option<Value>> {
+        if parts.iter().all(|p| p.trim().is_empty()) || samples.is_empty() {
+            return Ok(None);
+        }
+        match self.run(samples, parts, times, reference, context) {
+            Ok(review) => {
+                self.unavailable = false;
+                Ok(review)
+            }
+            Err(error) => {
+                eprintln!("error: Dictate Persian vowel analysis failed. {VOWEL_SETUP}");
+                if !reference.is_empty() {
+                    return Err(error.context(VowelUnavailable));
+                }
+                // A missing optional runtime must not lose a dictation on systems
+                // that only have the selected native model installed.
+                self.warn();
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -258,6 +375,14 @@ impl Recognizer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn vowel_worker_cannot_replace_or_reorder_native_text() {
+        assert!(inserts_marks_only("متا،  اپل!", "مِتا،  اَپِل!"));
+        assert!(!inserts_marks_only("متا", "میتا"));
+        assert!(!inserts_marks_only("مَتا", "مِتا"));
+        assert!(!inserts_marks_only("متا  اپل", "متا اپل"));
+    }
 
     #[test]
     fn pcm_count_and_samples_are_little_endian() {

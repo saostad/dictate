@@ -7,7 +7,7 @@ from types import SimpleNamespace
 spec = importlib.util.spec_from_file_location("worker", Path(__file__).resolve().parents[1] / "src/avaznevis_worker.py")
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
-SOUNDS = dict(ا="A", پ="p", ل="l", گ="g", ک="k", س="s", ی="iy", م="m", ت="t")
+SOUNDS = dict(ا="A", آ="A", پ="p", ل="l", گ="g", ک="k", س="s", ی="iy", م="m", ت="t")
 
 
 def phones(symbols, start=0, score=1):
@@ -59,3 +59,81 @@ class Vowels(unittest.TestCase):
             self.assertEqual(worker.spelling(word["text"])[0], text)
             if status != "not_found":
                 self.assertEqual(check["alignment"], "phones")
+
+    def test_untimed_transcript_uses_audio_order_and_preserves_formatting(self):
+        data = ["«متا»،  اپل!\nمتا؟"]
+        audio = phones("metA apel matA")
+        response = worker.decorate(data, None, audio, .55, SOUNDS, "مِتا اَپِل", 0)
+        self.assertEqual(response["parts"], ["«مِتا»،  اَپِل!\nمَتا؟"])
+        self.assertEqual([c["status"] for c in response["checks"]], ["match", "match", "mismatch"])
+        self.assertGreater(response["checks"][2]["start"], response["checks"][0]["end"])
+
+    def test_no_reference_as_recognition_hint_or_marks_on_unaligned_words(self):
+        data = ["متا   تست", "گلکسی"]
+        audio = phones("metA galaksi")
+        normal = worker.decorate(data, None, audio, .55, SOUNDS, "", 0)
+        review = worker.decorate(data, None, audio, .55, SOUNDS, "مَتا تِست", 0)
+        self.assertEqual(normal["parts"], ["مِتا   تست", "گَلَکْسی"])
+        self.assertEqual(normal["parts"], review["parts"])
+        self.assertEqual([c["status"] for c in review["checks"]], ["mismatch", "uncertain"])
+        self.assertIsNone(review["checks"][1]["start"])
+
+    def test_timed_context_is_not_reported_twice(self):
+        result = worker.decorate(["متا", "اپل"], [[0, 1], [1, 2]],
+                                 phones("metA")+phones("apel", 1), .55, SOUNDS,
+                                 "مِتا اَپِل", 1.)
+        self.assertEqual(result["parts"], ["متا", "اَپِل"])
+        self.assertEqual(result["checks"][0]["start"], 0.)
+        self.assertEqual(result["checks"][1]["status"], "not_found")
+
+    def test_time_edges_do_not_cut_off_a_terminal_vowel(self):
+        result = worker.decorate(["گلکسی"], [[0, .8]], phones("galaksi"), .55, SOUNDS, "گَلَکْسی", 0)
+        self.assertEqual(result["parts"], ["گَلَکْسی"])
+        self.assertEqual(result["checks"][0]["end"], .8)
+
+    def test_missing_acoustic_evidence_cannot_confirm_existing_marks(self):
+        result = worker.decorate(["مِتا"], None, [], .55, SOUNDS, "مِتا", 0)
+        self.assertEqual(result["checks"][0]["status"], "uncertain")
+
+    def test_vowel_carrier_alternatives_do_not_change_the_selected_transcript(self):
+        for variant in ["متئا", "متعا", "متآ"]:
+            result = worker.decorate([variant], None, phones("metA"), .55, SOUNDS, "مِتا", 0)
+            self.assertEqual(result["parts"], ["مِ"+variant[1:]])
+            self.assertEqual(result["checks"][0]["status"], "match")
+
+    def test_complete_group_corrects_a_short_native_window(self):
+        result = worker.decorate(["متا", "اپل"], [[0, 1], [1.94, 2]],
+                                 phones("metA apel"), .55, SOUNDS, "اَپِل", 0)
+        self.assertEqual(result["parts"], ["مِتا", "اَپِل"])
+        self.assertEqual(result["checks"][0]["status"], "match")
+
+    def test_disabled_pass_leaves_text_unchanged(self):
+        result = worker.decorate(["متا، اَپِل"], None, [], None, SOUNDS, "مِتا اَپِل", 0)
+        self.assertEqual(result["parts"], ["متا، اَپِل"])
+        self.assertEqual([c["status"] for c in result["checks"]], ["uncertain", "uncertain"])
+
+    def test_native_pass_reads_settings_per_request_and_never_decodes_speech(self):
+        settings = {"asr_persian_vowels": True, "asr_vowel_confidence": .75,
+                    "asr_chunk_seconds": 4, "device": "cpu"}
+        calls = []
+
+        def listen(audio, device, seconds):
+            calls.append((audio, device, seconds))
+            return phones("metA", score=.8)
+
+        # No speech engine on this adapter. An accidental second decode fails.
+        api = SimpleNamespace(Settings=lambda: settings, torch_device=lambda d: d,
+                              persian_vowels=SimpleNamespace(
+                                  listen=listen, MODEL="test", SOUNDS=SOUNDS))
+        request = dict(parts=["متا"], times=None, reference="مَتا")
+        reply = worker.native_vowels(api, "clip", request, 0.)
+        self.assertEqual(reply["parts"], ["مِتا"])
+        self.assertEqual(reply["review"]["checks"][0]["status"], "mismatch")
+        settings["asr_vowel_confidence"] = .9
+        reply = worker.native_vowels(api, "clip", request, 0.)
+        self.assertEqual(reply["parts"], ["متا"])
+        self.assertEqual(reply["review"]["checks"][0]["status"], "uncertain")
+        settings["asr_persian_vowels"] = False
+        request["reference"] = ""
+        self.assertEqual(worker.native_vowels(api, "clip", request, 0.)["parts"], ["متا"])
+        self.assertEqual(calls, [("clip", "cpu", 4)] * 2)

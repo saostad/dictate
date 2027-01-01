@@ -192,7 +192,7 @@ impl Engine {
                 false,
             ),
             "buzz-english" => Self::Batch(
-                asr::Asr::load_buzz(&model::buzz_english_model_dir_checked()?)?,
+                asr::Asr::load_buzz(&model::buzz_english_model_dir_checked()?, false)?,
                 false,
             ),
             "avaznevis" => Self::Batch(
@@ -200,7 +200,7 @@ impl Engine {
                 true,
             ),
             "buzz-persian" => Self::Batch(
-                asr::Asr::load_buzz(&model::buzz_persian_model_dir_checked()?)?,
+                asr::Asr::load_buzz(&model::buzz_persian_model_dir_checked()?, true)?,
                 false,
             ),
             _ => Self::Batch(asr::Asr::load(&model::model_dir_checked()?)?, true),

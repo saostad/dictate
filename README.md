@@ -745,20 +745,34 @@ another test, so its times are upper bounds.
 | 40 of continuous reading, about 20 s (FLEURS) | 9.5% WER, 2.9 s | 23.8% WER, 7.4 s | 17.3% WER, 15.2 s |
 | Peak memory | 1.8 GB | 1.8 GB | 3.5 GB |
 
-**AvazNevis (Karaoke)** is available under Persian in both Whole recording and
-Type at pauses. Choose AvazNevis and the transformers engine in Karaoke's
-Transcription settings. Enable **Mark Persian short vowels from audio** there
-to include high-confidence vowels. Process a Persian recording in Karaoke once
-to populate its offline model cache. Dictate sends mono audio over a private
-pipe to that same recognizer. A cold first recording takes longer.
+**Persian short vowels** are available with AvazNevis, TinyASR Persian,
+Persian Nano and BuzzASR Persian. Enable **Mark Persian short vowels from
+audio** in Karaoke's Transcription settings and use the local runtime with
+the AvaSanj weights cached. All four models use the same confidence setting.
+The first request can take longer while the vowel model loads.
+
+Dictate keeps each recognizer's spelling, spacing and punctuation. AvazNevis
+reuses its existing acoustic pass. With the other models, Dictate sends the
+audio and the selected model's words over a private pipe for vowel analysis
+only. TinyASR keeps its word times, including in Live mode where marks are
+added when words become final. Persian Nano and BuzzASR use sound alignment
+for the marks and keep segment-level timestamps. Ambiguous sounds can leave
+words partially marked. English models skip this step.
+
+To use AvazNevis itself for transcription, also choose AvazNevis and the
+transformers engine in Karaoke and cache its speech weights. This selection
+is independent of vowel analysis for the other Persian models.
 
 On macOS, Dictate uses `/Applications/Karaoke.app/Contents/Resources/app`
 and `~/Karaoke/runtime/ai-apple/bin/python`. Custom installations can set
 `DICTATE_AVAZNEVIS_ROOT` to the absolute folder containing the karaoke package
 and `DICTATE_AVAZNEVIS_PYTHON` to its AI Python executable.
 `DICTATE_AVAZNEVIS_TIMEOUT_SECONDS` accepts a positive whole number (default 120).
-Settings are read for each request. A missing engine or failed transcription
-returns an error and keeps the recording out of other recognizers.
+Settings are read for each request. A missing recognizer or failed transcription
+returns an error. If the optional vowel runtime is unavailable to a native
+model, ordinary dictation reports a warning and preserves the original text.
+The HTTP response then includes `vowels.fallback` and a message. An explicit
+pronunciation review that requires the missing runtime returns HTTP 503.
 
 [Persian Nano](https://huggingface.co/saostad/cohere-transcribe-2.0-nano-fa) is Cohere Transcribe 2.0 Nano fine-tuned for Persian (Farsi) on
 about 235 hours of openly licensed speech, released under Apache 2.0; `dictate
@@ -946,8 +960,11 @@ expose a language detector. Segments, when requested, use audio segment bounds
 rather than estimated word timestamps. Text is transcribed without translation
 or summarization. Requests never download missing models.
 
-With Persian vowels enabled in Karaoke, AvazNevis also adds short vowels
-and medial sukun to the transcript when acoustic alignment supports them.
+The `vowelReference` field in capabilities lists the supported model IDs
+(`avaznevis`, `tinyasr-persian`, `cohere-transcribe-2.0-nano-fa` and
+`buzzasr-persian`). `vowelRuntimeInstalled` checks the local runtime paths.
+It does not load the weights. With Persian vowels enabled, each Persian
+model adds short vowels and medial sukun when supported by the audio.
 To audit pronunciation, supply a space-separated list of marked words.
 The reference never guides recognition or fills in missing marks.
 
@@ -958,7 +975,8 @@ curl -F file=@clip.wav -F model=avaznevis -F language=fa \
 
 The optional `vowelReview` array contains a start time in seconds per segment
 and a `review` with the acoustic model, confidence threshold, decoded phones
-and `checks`. Each occurrence has segment-relative times. Checks compare
+and `checks`. Occurrence times are relative to the segment. They can be
+`null` when no audio span could be aligned to an untimed word. Checks compare
 only the requested fatha, kasra, damma and sukun. `differences` and `unknown`
 are zero-based letter positions. A `match` requires evidence for every
 requested mark. A `mismatch` identifies a different sound. `uncertain`

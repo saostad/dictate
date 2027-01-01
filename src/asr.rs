@@ -7,6 +7,7 @@ use parakeet_rs::ort::session::Session;
 use parakeet_rs::ort::session::builder::{AutoDevicePolicy, SessionBuilder};
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 
+use crate::avaznevis::{Transcript, Vowels};
 use crate::config::SpeechModel;
 use crate::segment::SegmentStart;
 
@@ -26,6 +27,7 @@ enum Engine {
 
 pub struct Asr {
     engine: Engine,
+    vowels: Option<Box<Vowels>>,
     cpu_fallback: Option<CpuFallback>,
 }
 
@@ -424,6 +426,7 @@ impl Asr {
             }
         );
         Ok(Self {
+            vowels: None,
             engine: Engine::Parakeet(model),
             cpu_fallback: directml.then(|| CpuFallback {
                 dir: dir.to_path_buf(),
@@ -450,6 +453,7 @@ impl Asr {
             })?;
         eprintln!("using {threads} threads");
         Ok(Self {
+            vowels: None,
             engine: Engine::Fluid(model),
             cpu_fallback: None,
         })
@@ -468,6 +472,7 @@ impl Asr {
         let model = crate::whisper::Whisper::load(&path, threads)
             .with_context(|| format!("Loading Whisper model from {} failed", path.display()))?;
         Ok(Self {
+            vowels: None,
             engine: Engine::Whisper(model),
             cpu_fallback: None,
         })
@@ -489,19 +494,24 @@ impl Asr {
         })?;
         eprintln!("using {threads} threads");
         Ok(Self {
+            vowels: Some(Box::default()),
             engine: Engine::Cohere(model),
             cpu_fallback: None,
         })
     }
 
     /// Load a BuzzASR model (English or Persian) from `dir`.
-    pub fn load_buzz(dir: &Path) -> anyhow::Result<Self> {
-        Self::load_buzz_with_threads(dir, intra_threads())
+    pub fn load_buzz(dir: &Path, persian: bool) -> anyhow::Result<Self> {
+        Self::load_buzz_with_threads(dir, intra_threads(), persian)
     }
 
     /// Load a BuzzASR model with an explicit thread count (the benchmark
     /// measures 1/2 threads through this constructor).
-    pub(crate) fn load_buzz_with_threads(dir: &Path, threads: usize) -> anyhow::Result<Self> {
+    pub(crate) fn load_buzz_with_threads(
+        dir: &Path,
+        threads: usize,
+        persian: bool,
+    ) -> anyhow::Result<Self> {
         let model = crate::buzz::BuzzModel::load_with_threads(dir, threads).with_context(|| {
             format!(
                 "Loading the BuzzASR speech model from {} failed. If this keeps happening, delete that folder and download it again",
@@ -510,6 +520,7 @@ impl Asr {
         })?;
         eprintln!("using {threads} threads");
         Ok(Self {
+            vowels: persian.then(Box::default),
             engine: Engine::Buzz(Box::new(model)),
             cpu_fallback: None,
         })
@@ -535,15 +546,18 @@ impl Asr {
             })?;
         eprintln!("using {threads} threads");
         Ok(Self {
+            vowels: Some(Box::default()),
             engine: Engine::TinyAsr(Box::new(model)),
             cpu_fallback: None,
         })
     }
 
     /// Access the resident TinyASR model for Live streaming sessions.
-    pub(crate) fn tinyasr(&self) -> Option<&crate::tinyasr_engine::TinyAsrModel> {
+    pub(crate) fn tinyasr(
+        &mut self,
+    ) -> Option<(&crate::tinyasr_engine::TinyAsrModel, &mut Vowels)> {
         match &self.engine {
-            Engine::TinyAsr(model) => Some(model),
+            Engine::TinyAsr(model) => Some((model, self.vowels.as_deref_mut()?)),
             _ => None,
         }
     }
@@ -565,14 +579,15 @@ impl Asr {
                 Self::load_cohere(&crate::model::configured_persian_nano_dir()?)
             }
             SpeechModel::BuzzEnglish => {
-                Self::load_buzz(&crate::model::buzz_english_model_dir_checked()?)
+                Self::load_buzz(&crate::model::buzz_english_model_dir_checked()?, false)
             }
             SpeechModel::AvazNevis => Ok(Self {
+                vowels: None,
                 engine: Engine::AvazNevis(Box::new(crate::avaznevis::Recognizer::load()?)),
                 cpu_fallback: None,
             }),
             SpeechModel::BuzzPersian => {
-                Self::load_buzz(&crate::model::buzz_persian_model_dir_checked()?)
+                Self::load_buzz(&crate::model::buzz_persian_model_dir_checked()?, true)
             }
             SpeechModel::TinyAsrPersian => {
                 Self::load_tinyasr_persian(&crate::model::tinyasr_persian_model_dir_checked()?)
@@ -580,20 +595,67 @@ impl Asr {
         }
     }
 
+    /// Shared by the API, plain dictation, timestamped output and Pauses.
+    /// Only TinyASR and AvazNevis can trim left context using native times.
+    fn persian(
+        &mut self,
+        samples: &[f32],
+        reference: &str,
+        context: f32,
+    ) -> anyhow::Result<Transcript> {
+        if let Engine::AvazNevis(model) = &mut self.engine {
+            return model.review(samples, reference, context);
+        }
+        let vowels = self
+            .vowels
+            .as_deref_mut()
+            .context("Expected a Persian recognizer")?;
+        if let Engine::TinyAsr(model) = &self.engine {
+            let mut words = model.transcribe_words(samples)?;
+            let times: Vec<_> = words.iter().map(|w| (w.start, w.end)).collect();
+            let mut parts: Vec<_> = words.iter_mut().map(|w| &mut w.text).collect();
+            let review = vowels.apply(samples, &mut parts, Some(&times), reference, context)?;
+            if context > 0. {
+                words = keep_words_after(&words, context);
+            }
+            return Ok(Transcript {
+                text: join_words(&words),
+                words,
+                review,
+            });
+        }
+        let mut text = match &mut self.engine {
+            Engine::Buzz(model) => model.transcribe(samples)?,
+            Engine::Cohere(model) => model.transcribe(samples)?,
+            _ => anyhow::bail!("Expected a Persian recognizer"),
+        }
+        .trim()
+        .to_owned();
+        let review = vowels.apply(samples, &mut [&mut text], None, reference, 0.)?;
+        Ok(Transcript {
+            text,
+            words: Vec::new(),
+            review,
+        })
+    }
+
+    pub(crate) fn vowels_unavailable(&self) -> bool {
+        self.vowels.as_deref().is_some_and(|v| v.unavailable)
+    }
+
     pub(crate) fn review_vowels(
         &mut self,
         piece: &crate::segment::Segment,
         reference: &str,
-    ) -> anyhow::Result<crate::avaznevis::Transcript> {
-        let Engine::AvazNevis(model) = &mut self.engine else {
-            anyhow::bail!("Select AvazNevis to review vowels")
-        };
-        if piece.context.is_empty() {
-            return model.review(&piece.audio, reference, 0.);
+    ) -> anyhow::Result<Transcript> {
+        if piece.context.is_empty()
+            || !matches!(self.engine, Engine::AvazNevis(_) | Engine::TinyAsr(_))
+        {
+            return self.persian(&piece.audio, reference, 0.);
         }
         let mut audio = piece.context.clone();
         audio.extend_from_slice(&piece.audio);
-        model.review(
+        self.persian(
             &audio,
             reference,
             piece.context.len() as f32 / crate::audio::TARGET_SAMPLE_RATE as f32,
@@ -601,6 +663,9 @@ impl Asr {
     }
 
     pub fn transcribe(&mut self, samples: &[f32]) -> anyhow::Result<String> {
+        if self.vowels.is_some() {
+            return self.persian(samples, "", 0.).map(|t| t.text);
+        }
         let result = match &mut self.engine {
             Engine::Parakeet(model) => model
                 .transcribe_samples(samples.to_vec(), 16_000, 1, None)
@@ -610,14 +675,9 @@ impl Asr {
                 .transcribe(samples)
                 .map(|text| text.trim().to_string()),
             Engine::Whisper(model) => model.transcribe(samples),
-            Engine::Cohere(model) => model
-                .transcribe(samples)
-                .map(|text| text.trim().to_string()),
+            Engine::Cohere(_) | Engine::TinyAsr(_) => unreachable!("Persian models handled above"),
             Engine::AvazNevis(model) => model.transcribe(samples).map(|result| result.text),
             Engine::Buzz(model) => model
-                .transcribe(samples)
-                .map(|text| text.trim().to_string()),
-            Engine::TinyAsr(model) => model
                 .transcribe(samples)
                 .map(|text| text.trim().to_string()),
         };
@@ -655,7 +715,7 @@ impl Asr {
             Engine::Buzz(_) => {
                 anyhow::bail!("The BuzzASR speech models do not expose word timestamps")
             }
-            Engine::TinyAsr(model) => model.transcribe_words(samples),
+            Engine::TinyAsr(_) => self.persian(samples, "", 0.).map(|t| t.words),
         };
         match result {
             Err(err) if self.activate_cpu_fallback(&err)? => self.transcribe_words(samples),

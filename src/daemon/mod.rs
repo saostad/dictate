@@ -5050,7 +5050,7 @@ fn transcribe_worker(
                 }
             }
             Job::TinyAsrStart => {
-                if run_tinyasr_live_session(&models, &mut queue, &rx, &mut typer, &proxy) {
+                if run_tinyasr_live_session(&mut models, &mut queue, &rx, &mut typer, &proxy) {
                     break;
                 }
             }
@@ -5382,14 +5382,14 @@ fn type_moonshine_text(
 /// reloading it. Returns `true` if the event loop proxy closed and the worker
 /// should exit.
 fn run_tinyasr_live_session(
-    models: &WorkerModels,
+    models: &mut WorkerModels,
     queue: &mut std::collections::VecDeque<Job>,
     rx: &mpsc::Receiver<Job>,
     typer: &mut Result<crate::typer::Typer, anyhow::Error>,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> bool {
-    let mut session = match models.persian.as_ref().and_then(|asr| asr.tinyasr()) {
-        Some(model) => match model.start_session() {
+    let mut session = match models.persian.as_mut().and_then(|asr| asr.tinyasr()) {
+        Some((model, vowels)) => match model.start_session(vowels) {
             Ok(session) => Some(session),
             Err(err) => {
                 report_moonshine_failure(err);
@@ -5434,7 +5434,7 @@ fn run_tinyasr_live_session(
                 }
                 if update.partial != run.last_partial {
                     if let Some(partial) = update.partial.as_deref() {
-                        dlog!("tinyasr partial: {partial}");
+                        dlog!("tinyasr partial: {} chars", partial.chars().count());
                     }
                     run.last_partial = update.partial;
                 }

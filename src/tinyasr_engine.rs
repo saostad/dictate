@@ -12,6 +12,7 @@ use std::time::Instant;
 use anyhow::Context;
 
 use crate::asr::Word;
+use crate::avaznevis::Vowels;
 
 /// Language code inside `fa.tzf`.
 const PERSIAN_LANG: &str = "fa";
@@ -59,12 +60,6 @@ impl TinyAsrModel {
         Ok(Self { models })
     }
 
-    /// Transcribe 16 kHz mono audio in full-context mode (`beam=4`).
-    pub(crate) fn transcribe(&self, samples: &[f32]) -> anyhow::Result<String> {
-        let words = self.transcribe_raw_words(samples)?;
-        Ok(join_tinyasr_words(&words))
-    }
-
     /// Transcribe 16 kHz mono audio with word-level timestamps (seconds).
     pub(crate) fn transcribe_words(&self, samples: &[f32]) -> anyhow::Result<Vec<Word>> {
         let raw = self.transcribe_raw_words(samples)?;
@@ -90,7 +85,10 @@ impl TinyAsrModel {
 
     /// Start one Live streaming session paced by a monotonic clock, so
     /// full-context pause re-decodes never fall behind real time.
-    pub(crate) fn start_session(&self) -> anyhow::Result<TinyAsrSession<'_>> {
+    pub(crate) fn start_session<'a>(
+        &'a self,
+        vowels: &'a mut Vowels,
+    ) -> anyhow::Result<TinyAsrSession<'a>> {
         let started = Instant::now();
         let opts = tinyasr::Options {
             start_lang: PERSIAN_LANG.to_string(),
@@ -102,6 +100,8 @@ impl TinyAsrModel {
         Ok(TinyAsrSession {
             session,
             had_output: false,
+            vowels,
+            pending: PendingAudio::default(),
         })
     }
 }
@@ -118,12 +118,76 @@ pub(crate) struct LiveUpdate {
 /// Active Live streaming session borrowing a resident [`TinyAsrModel`].
 pub(crate) struct TinyAsrSession<'m> {
     session: tinyasr::Session<'m>,
+    vowels: &'m mut Vowels,
+    pending: PendingAudio,
     had_output: bool,
+}
+
+/// TinyASR word times are absolute. Keep only the audio not yet committed,
+/// including the lookahead it used to decide on the preceding sentence.
+#[derive(Default)]
+struct PendingAudio {
+    samples: std::collections::VecDeque<f32>,
+    offset: usize,
+    open: bool,
+}
+impl PendingAudio {
+    fn commit(&mut self, words: &mut [tinyasr::Word], vowels: &mut Vowels) {
+        let Some(last) = words.last() else { return };
+        let rate = crate::audio::TARGET_SAMPLE_RATE as f32;
+        let boundary = |seconds: f32| {
+            ((seconds * rate).round() as usize)
+                .saturating_sub(self.offset)
+                .min(self.samples.len())
+        };
+        let start = boundary(words[0].start);
+        let end = boundary(last.end);
+        if end > start {
+            let origin = (self.offset + start) as f32 / rate;
+            let times: Vec<_> = words
+                .iter()
+                .map(|w| ((w.start - origin).max(0.), (w.end - origin).max(0.)))
+                .collect();
+            let mut parts: Vec<_> = words.iter_mut().map(|w| &mut w.text).collect();
+            if vowels
+                .apply(
+                    &self.samples.make_contiguous()[start..end],
+                    &mut parts,
+                    Some(&times),
+                    "",
+                    0.,
+                )
+                .is_err()
+            {
+                vowels.warn();
+            }
+        } else if words
+            .iter()
+            .any(|w| w.text.chars().any(char::is_alphabetic))
+        {
+            vowels.warn();
+        }
+        self.samples.drain(..end);
+        self.offset += end;
+        self.open = false;
+    }
+
+    fn trim_silence(&mut self) {
+        if !self.open {
+            let discard = self
+                .samples
+                .len()
+                .saturating_sub(crate::segment::MAX_SEGMENT_SAMPLES);
+            self.samples.drain(..discard);
+            self.offset += discard;
+        }
+    }
 }
 
 impl TinyAsrSession<'_> {
     /// Feed 16 kHz mono audio and collect any newly committed text.
     pub(crate) fn push(&mut self, samples: &[f32]) -> LiveUpdate {
+        self.pending.samples.extend(samples);
         let events = self.session.push(samples);
         self.apply_events(events)
     }
@@ -139,13 +203,15 @@ impl TinyAsrSession<'_> {
         let mut partial = None;
         for event in events {
             match event {
-                tinyasr::Event::Commit(words) => {
+                tinyasr::Event::Commit(mut words) => {
+                    self.pending.commit(&mut words, self.vowels);
                     append_commit(&mut completed, &mut self.had_output, &words);
                 }
                 tinyasr::Event::Partial { open, tail } => {
                     let mut combined = open;
                     combined.extend(tail);
                     let text = join_tinyasr_words(&combined);
+                    self.pending.open = !text.is_empty();
                     if !text.is_empty() {
                         partial = Some(text);
                     }
@@ -155,6 +221,7 @@ impl TinyAsrSession<'_> {
                 | tinyasr::Event::Language(_) => {}
             }
         }
+        self.pending.trim_silence();
         LiveUpdate { completed, partial }
     }
 }
@@ -241,6 +308,24 @@ mod tests {
             end,
             join,
         }
+    }
+
+    #[test]
+    fn live_silence_is_bounded_and_a_commit_preserves_future_samples() {
+        let mut pending = PendingAudio::default();
+        pending
+            .samples
+            .resize(crate::segment::MAX_SEGMENT_SAMPLES + 10, 0.);
+        pending.trim_silence();
+        assert_eq!(pending.offset, 10);
+        pending.samples = [0., 1., 2., 3.].into();
+        let rate = crate::audio::TARGET_SAMPLE_RATE as f32;
+        pending.commit(
+            &mut [word("", 10. / rate, 12. / rate, false)],
+            &mut Vowels::default(),
+        );
+        assert_eq!(pending.samples, [2., 3.]);
+        assert_eq!(pending.offset, 12);
     }
 
     #[test]

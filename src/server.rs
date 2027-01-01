@@ -363,24 +363,45 @@ impl Transcriber for Native {
         let mut segments = Vec::new();
         let mut text = String::new();
         let mut reviews = Vec::new();
+        let mut unavailable = false;
         for piece in pieces {
             let engine = self.engine.as_mut().expect("loaded engine");
             let decoded = if let (Some(reference), crate::transcription::Engine::Batch(batch, _)) =
                 (&r.vowel_reference, &mut *engine)
             {
-                batch.review_vowels(&piece,reference).and_then(|transcript| {
-                    let review=transcript.review.ok_or_else(||anyhow::anyhow!("Missing vowel review"))?;
-                    reviews.push(json!({"start":piece.offset as f64 / crate::audio::TARGET_SAMPLE_RATE as f64,"review":review}));
-                    Ok((transcript.text,None))
-                })
+                batch
+                    .review_vowels(&piece, reference)
+                    .and_then(|transcript| {
+                        if !crate::asr::is_empty_transcript(&transcript.text) {
+                            let review = transcript
+                                .review
+                                .ok_or_else(|| anyhow::anyhow!("Missing vowel review"))?;
+                            reviews.push(json!({
+                                "start":piece.offset as f64 / crate::audio::TARGET_SAMPLE_RATE as f64,
+                                "review":review
+                            }));
+                        }
+                        Ok((transcript.text, None))
+                    })
             } else {
                 engine.decode(&piece, false)
             };
+            if let crate::transcription::Engine::Batch(batch, _) = engine {
+                unavailable |= batch.vowels_unavailable();
+            }
             let (part, _) = match decoded {
                 Ok(part) => part,
                 Err(error) => {
                     // A streaming engine may retain partial state after an error.
                     self.unload();
+                    if error.is::<crate::avaznevis::VowelUnavailable>() {
+                        return Err(ApiError::new(
+                            503,
+                            Some(3),
+                            "vowels_unavailable",
+                            crate::avaznevis::VOWEL_SETUP,
+                        ));
+                    }
                     return Err(ApiError::internal("decode", &error.to_string()));
                 }
             };
@@ -397,6 +418,9 @@ impl Transcriber for Native {
             return Err(empty());
         }
         let mut value = json!({"contract":1,"version":VERSION,"text":text,"language":r.model.language(),"languageProbability":null,"durationSec":duration,"model":r.model.id,"device":device(r.model),"timings":{"loadMs":load_ms,"transcribeMs":start.elapsed().as_millis()}});
+        if unavailable {
+            value["vowels"] = json!({"fallback":true,"message":crate::avaznevis::VOWEL_SETUP});
+        }
         if r.vowel_reference.is_some() {
             value["vowelReview"] = json!(reviews);
         }
@@ -670,7 +694,7 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
         ));
     }
     if let Some(reference) = vowel_reference
-        && (model.engine != "avaznevis"
+        && (model.language() != "fa"
             || !reference
                 .chars()
                 .zip(reference.chars().skip(1))
@@ -681,7 +705,7 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
                 }))
     {
         return Err(ApiError::bad(
-            "Use a vowel-marked Persian vowelReference with AvazNevis.",
+            "Use a vowel-marked vowelReference with a Persian model.",
         ));
     }
     Ok(Transcribe {
@@ -693,7 +717,12 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
     })
 }
 fn capabilities(settings: &Settings) -> Value {
-    json!({"contract":1,"version":VERSION,"vowelReference":["avaznevis"],"models":MODELS.iter().map(|m|json!({"id":m.id,"label":m.label,"languages":[m.language()],"installed":installed(m),"sizeBytes":size(m)})).collect::<Vec<_>>(),"inputFormats":["wav","mp3","flac","ogg/vorbis","aac","m4a","webm/vorbis","mkv","mp4"],"languages":["en","fa","auto"],"device":device(default_model(settings)),"limits":{"maxDurationSec":settings.server.max_duration_secs,"maxUploadBytes":settings.server.max_upload_bytes,"maxConcurrency":settings.server.max_concurrency,"maxQueue":settings.server.max_queue,"maxHandlers":settings.server.max_handlers}})
+    let persian: Vec<_> = MODELS
+        .iter()
+        .filter(|m| m.language() == "fa")
+        .map(|m| m.id)
+        .collect();
+    json!({"contract":1,"version":VERSION,"vowelReference":persian,"vowelRuntimeInstalled":crate::avaznevis::paths().is_ok(),"models":MODELS.iter().map(|m|json!({"id":m.id,"label":m.label,"languages":[m.language()],"installed":installed(m),"sizeBytes":size(m)})).collect::<Vec<_>>(),"inputFormats":["wav","mp3","flac","ogg/vorbis","aac","m4a","webm/vorbis","mkv","mp4"],"languages":["en","fa","auto"],"device":device(default_model(settings)),"limits":{"maxDurationSec":settings.server.max_duration_secs,"maxUploadBytes":settings.server.max_upload_bytes,"maxConcurrency":settings.server.max_concurrency,"maxQueue":settings.server.max_queue,"maxHandlers":settings.server.max_handlers}})
 }
 fn health_json(missing: Value, auth: bool, models: BTreeSet<String>) -> Value {
     json!({"contract":1,"version":VERSION,"ready":missing.as_array().is_some_and(|m| m.is_empty()),"missing":missing,"auth":if auth {"token"} else {"none"},"modelsLoaded":models})
@@ -1499,10 +1528,14 @@ mod tests {
     }
 
     #[test]
-    fn reference_needs_persian_marks_and_avaznevis() {
+    fn reference_requires_marks_and_accepts_every_persian_engine() {
         let server = TestServer::start(Settings::default(), None, |_| Box::new(Fake));
         for (model, reference, status) in [
             ("avaznevis", "مِتا اَپِل", 200),
+            ("tinyasr-persian", "گَلَکْسی", 200),
+            ("cohere-transcribe-2.0-nano-fa", "مِتا", 200),
+            ("buzzasr-persian", "اَپِل", 200),
+            ("buzzasr-english", "مِتا", 400),
             ("avaznevis", "متا", 400),
             ("avaznevis", "ِ", 400),
             ("whisper-tiny-en", "مِتا", 400),
@@ -1519,6 +1552,17 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn capabilities_declare_only_persian_vowel_engines() {
+        let v = capabilities(&Settings::default());
+        let ids: Vec<_> = MODELS
+            .iter()
+            .filter(|m| m.language() == "fa")
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(v["vowelReference"], json!(ids));
     }
 
     #[test]
