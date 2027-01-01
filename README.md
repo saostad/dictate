@@ -963,7 +963,10 @@ only the requested fatha, kasra, damma and sukun. `differences` and `unknown`
 are zero-based letter positions. A `match` requires evidence for every
 requested mark. A `mismatch` identifies a different sound. `uncertain`
 means insufficient evidence. `not_found` means the spelling was absent
-in that segment, including possible transcription errors. When `enabled`
+in that segment, including possible transcription errors. A check with
+`alignment: "phones"` uses a full acoustic alignment when the recognizer
+spelled a vowel differently (for example, میتا for مِتا). This never rewrites
+the transcript to agree with the expected spelling. When `enabled`
 is false, enable Persian vowels in Karaoke before assessing pronunciation.
 The reference is limited to the configured maximum header size.
 

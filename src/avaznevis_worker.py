@@ -58,8 +58,8 @@ def evidence(word, units, confidence, sounds):
             return None
         tail = match(i+1, j+1)
         if tail is not None:
-            if i == 0 and c in "اع" and heard[j] in SHORT:
-                return ((i, j, SHORT[heard[j]]),) + tail
+            if i == 0 and c in "اع" and heard[j] in "aeoA":
+                return ((i, j, SHORT.get(heard[j], heard[j])),) + tail
             if (i+1 < len(base) and j+1 < len(heard) and
                     heard[j] not in "aeoiuA" and heard[j+1] not in "aeoiuA" and
                     units[j+1].confidence >= confidence):
@@ -87,13 +87,18 @@ def annotate(text, marks):
     return "".join(out)
 
 
+def consonants(base):
+    """Index alternate vowel carriers. Keep the onset, including initial alef."""
+    return base[:1].replace("آ", "ا") + base[1:].translate(str.maketrans("", "", "اویآع"))
+
+
 def review_words(words, phones, confidence, sounds, reference):
     times = [p.time for p in phones]
     targets = {}
     for ref in dict.fromkeys(reference.split()):
         base, expected = spelling(ref)
         if expected:
-            targets.setdefault(base, []).append((ref, expected))
+            targets.setdefault(consonants(base), []).append((ref, base, expected))
     checks = []
     matched = set()
     for word in words:
@@ -102,20 +107,31 @@ def review_words(words, phones, confidence, sounds, reference):
         units = [p for p in phones[bisect_left(times, start):bisect_left(times, end)] if p.symbol != " "]
         heard = evidence(word["text"], units, confidence, sounds) if confidence is not None else {}
         word["text"] = annotate(word["text"], heard)
-        for ref, expected in targets.get(base, []):
+        for ref, spelling_key, expected in targets.get(consonants(base), []):
+            if base == spelling_key:
+                observed = {**heard, **present} if confidence is not None else {}
+                for i in present.keys() & heard.keys():
+                    if present[i] != heard[i]:
+                        del observed[i]
+            else:
+                # An ASR spelling such as میتا or اوپل can itself be the error.
+                # Require a full alignment to independent phones. Never apply
+                # the alternative's marks or spelling to the actual transcript.
+                if confidence is None or not units:
+                    continue
+                observed = evidence(spelling_key, units, confidence, sounds)
+                if not (expected.keys() & observed.keys()):
+                    continue
             matched.add(ref)
-            observed = {**heard, **present} if confidence is not None else {}
-            for i in present.keys() & heard.keys():
-                if present[i] != heard[i]:
-                    del observed[i]
             differences = [i for i in expected if i in observed and observed[i] != expected[i]]
             unknown = [i for i in expected if i not in observed]
             status = "mismatch" if differences else "uncertain" if unknown else "match"
             checks.append(dict(expected=ref, heard=word["text"], status=status, start=start, end=end,
+                               alignment="spelling" if base == spelling_key else "phones",
                                differences=differences, unknown=unknown,
                                phones="".join(p.symbol for p in units)))
     for pairs in targets.values():
-        for ref, _ in pairs:
+        for ref, _, _ in pairs:
             if ref not in matched:
                 checks.append(dict(expected=ref, status="not_found"))
     return checks

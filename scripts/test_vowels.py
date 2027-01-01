@@ -42,3 +42,20 @@ class Vowels(unittest.TestCase):
         check, = worker.review_words([word], phones("metA"), .55, SOUNDS, "مِتا")
         self.assertEqual(check["status"], "uncertain")
         self.assertEqual(word["text"], "مَتا")
+
+    def test_alternate_vowel_letters_need_independent_alignment(self):
+        for text, ref, acoustic, status in [
+            ("میتا", "مِتا", "mitA", "mismatch"),
+            ("متآ", "مِتا", "metA", "match"),
+            ("متعا", "مِتا", "metA", "match"),
+            ("اوپل", "اَپِل", "opel", "mismatch"),
+            ("آپل", "اَپِل", "Apl", "mismatch"),
+            ("پل", "اَپِل", "pol", "not_found"),
+            ("آب", "اَپِل", "apel", "not_found"),
+        ]:
+            word = dict(start=0, end=1, text=text)
+            check, = worker.review_words([word], phones(acoustic), .55, SOUNDS, ref)
+            self.assertEqual(check["status"], status, text)
+            self.assertEqual(worker.spelling(word["text"])[0], text)
+            if status != "not_found":
+                self.assertEqual(check["alignment"], "phones")
