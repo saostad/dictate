@@ -36,6 +36,7 @@ pub(crate) fn paths() -> Result<(PathBuf, PathBuf)> {
 pub(crate) struct Transcript {
     pub text: String,
     pub words: Vec<Word>,
+    pub review: Option<Value>,
 }
 
 fn decode(value: Value) -> Result<Transcript> {
@@ -78,16 +79,24 @@ fn decode(value: Value) -> Result<Transcript> {
             .eq(text.split_whitespace()),
         "AvazNevis returned inconsistent word timing."
     );
-    Ok(Transcript { text, words })
+    Ok(Transcript {
+        text,
+        words,
+        review: value.get("review").cloned(),
+    })
 }
 
-fn frame(samples: &[f32]) -> Result<Vec<u8>> {
+fn frame(samples: &[f32], reference: &str, context_secs: f32) -> Result<Vec<u8>> {
     ensure!(
         !samples.is_empty() && samples.iter().all(|s| s.is_finite()),
         "Invalid AvazNevis audio"
     );
     let count = u32::try_from(samples.len()).context("Recording is too long")?;
-    let mut data = Vec::with_capacity(4 + std::mem::size_of_val(samples));
+    let length = u32::try_from(reference.len()).context("Reference too long")?;
+    let mut data = Vec::with_capacity(12 + reference.len() + std::mem::size_of_val(samples));
+    data.extend(length.to_le_bytes());
+    data.extend(context_secs.to_le_bytes());
+    data.extend_from_slice(reference.as_bytes());
     data.extend(count.to_le_bytes());
     for sample in samples {
         data.extend(sample.to_le_bytes());
@@ -128,7 +137,7 @@ impl Worker {
         }
         let mut child = command
             .current_dir(&root)
-            .args(["-m", "karaoke.persian_asr", "--pcm"])
+            .args(["-c", include_str!("avaznevis_worker.py")])
             .env("PYTHONPATH", root)
             .env("PYTHONSAFEPATH", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -172,7 +181,7 @@ impl Worker {
         };
         let ready = worker.receive()?;
         ensure!(
-            ready["protocol"] == 1 && ready["model"] == MODEL,
+            ready["protocol"] == 2 && ready["model"] == MODEL,
             "Update Karaoke to use AvazNevis."
         );
         Ok(worker)
@@ -212,13 +221,22 @@ impl Recognizer {
         Ok(Self(Some(Worker::start()?)))
     }
     pub(crate) fn transcribe(&mut self, samples: &[f32]) -> Result<Transcript> {
+        self.review(samples, "", 0.)
+    }
+    pub(crate) fn review(
+        &mut self,
+        samples: &[f32],
+        reference: &str,
+        context_secs: f32,
+    ) -> Result<Transcript> {
         if samples.is_empty() {
             return Ok(Transcript {
                 text: String::new(),
                 words: Vec::new(),
+                review: None,
             });
         }
-        let data = frame(samples)?;
+        let data = frame(samples, reference, context_secs)?;
         let generation = paths()?.0.join("karaoke").metadata()?.modified()?;
         let mut worker = match self.0.take() {
             Some(worker) if worker.generation == generation => worker,
@@ -244,10 +262,12 @@ mod tests {
     #[test]
     fn pcm_count_and_samples_are_little_endian() {
         assert_eq!(
-            frame(&[0.25, -0.25]).unwrap(),
-            [2, 0, 0, 0, 0, 0, 128, 62, 0, 0, 128, 190]
+            frame(&[0.25, -0.25], "ِ", 1.).unwrap(),
+            [
+                2, 0, 0, 0, 0, 0, 128, 63, 0xd9, 0x90, 2, 0, 0, 0, 0, 0, 128, 62, 0, 0, 128, 190
+            ]
         );
-        assert!(frame(&[f32::NAN]).is_err());
+        assert!(frame(&[f32::NAN], "", 0.).is_err());
     }
 
     #[test]

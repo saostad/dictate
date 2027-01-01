@@ -946,6 +946,27 @@ expose a language detector. Segments, when requested, use audio segment bounds
 rather than estimated word timestamps. Text is transcribed without translation
 or summarization. Requests never download missing models.
 
+With Persian vowels enabled in Karaoke, AvazNevis also adds short vowels
+and medial sukun to the transcript when acoustic alignment supports them.
+To audit pronunciation, supply a space-separated list of marked words.
+The reference never guides recognition or fills in missing marks.
+
+```sh
+curl -F file=@clip.wav -F model=avaznevis -F language=fa \
+  -F 'vowelReference=مِتا اَپِل گَلَکْسی' http://127.0.0.1:7342/v1/transcribe
+```
+
+The optional `vowelReview` array contains a start time in seconds per segment
+and a `review` with the acoustic model, confidence threshold, decoded phones
+and `checks`. Each occurrence has segment-relative times. Checks compare
+only the requested fatha, kasra, damma and sukun. `differences` and `unknown`
+are zero-based letter positions. A `match` requires evidence for every
+requested mark. A `mismatch` identifies a different sound. `uncertain`
+means insufficient evidence. `not_found` means the spelling was absent
+in that segment, including possible transcription errors. When `enabled`
+is false, enable Persian vowels in Karaoke before assessing pronunciation.
+The reference is limited to the configured maximum header size.
+
 WAV (PCM/float, mono/stereo, resampled), MP3, FLAC, Ogg/Vorbis, AAC/M4A and
 supported audio tracks in MP4/MKV/WebM are accepted. Opus is unsupported (415/code
 4); browser clients should convert WebM/Opus to WAV before uploading.

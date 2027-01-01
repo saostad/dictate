@@ -55,6 +55,7 @@ struct Transcribe {
     model: &'static Model,
     max_duration: f64,
     segments: bool,
+    vowel_reference: Option<String>,
 }
 #[derive(Debug)]
 struct Model {
@@ -361,12 +362,20 @@ impl Transcriber for Native {
         };
         let mut segments = Vec::new();
         let mut text = String::new();
+        let mut reviews = Vec::new();
         for piece in pieces {
-            let decoded = self
-                .engine
-                .as_mut()
-                .expect("loaded engine")
-                .decode(&piece, false);
+            let engine = self.engine.as_mut().expect("loaded engine");
+            let decoded = if let (Some(reference), crate::transcription::Engine::Batch(batch, _)) =
+                (&r.vowel_reference, &mut *engine)
+            {
+                batch.review_vowels(&piece,reference).and_then(|transcript| {
+                    let review=transcript.review.ok_or_else(||anyhow::anyhow!("Missing vowel review"))?;
+                    reviews.push(json!({"start":piece.offset as f64 / crate::audio::TARGET_SAMPLE_RATE as f64,"review":review}));
+                    Ok((transcript.text,None))
+                })
+            } else {
+                engine.decode(&piece, false)
+            };
             let (part, _) = match decoded {
                 Ok(part) => part,
                 Err(error) => {
@@ -388,6 +397,9 @@ impl Transcriber for Native {
             return Err(empty());
         }
         let mut value = json!({"contract":1,"version":VERSION,"text":text,"language":r.model.language(),"languageProbability":null,"durationSec":duration,"model":r.model.id,"device":device(r.model),"timings":{"loadMs":load_ms,"transcribeMs":start.elapsed().as_millis()}});
+        if r.vowel_reference.is_some() {
+            value["vowelReview"] = json!(reviews);
+        }
         if r.segments {
             value["segments"] = json!(segments);
         }
@@ -560,7 +572,16 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
             }
         }
         let name = name.ok_or_else(bad)?;
-        if !["file", "language", "model", "maxDurationSec", "segments"].contains(&name) {
+        if ![
+            "file",
+            "language",
+            "model",
+            "maxDurationSec",
+            "segments",
+            "vowelReference",
+        ]
+        .contains(&name)
+        {
             return Err(bad());
         }
         rest = &rest[pos + 4..];
@@ -642,7 +663,29 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
         "false" => false,
         _ => return Err(bad()),
     };
+    let vowel_reference = field("vowelReference")?.map(str::trim);
+    if vowel_reference.is_some_and(|r| r.len() > settings.server.max_header_bytes) {
+        return Err(ApiError::bad(
+            "Shorten vowelReference to the configured header size.",
+        ));
+    }
+    if let Some(reference) = vowel_reference
+        && (model.engine != "avaznevis"
+            || !reference
+                .chars()
+                .zip(reference.chars().skip(1))
+                .any(|(c, v)| {
+                    c.is_alphabetic()
+                        && ('\u{0600}'..='\u{06ff}').contains(&c)
+                        && matches!(v, 'َ' | 'ِ' | 'ُ' | 'ْ')
+                }))
+    {
+        return Err(ApiError::bad(
+            "Use a vowel-marked Persian vowelReference with AvazNevis.",
+        ));
+    }
     Ok(Transcribe {
+        vowel_reference: vowel_reference.map(str::to_owned),
         file,
         model,
         max_duration,
@@ -650,7 +693,7 @@ fn validate(body: &[u8], content_type: &str, settings: &Settings) -> Result<Tran
     })
 }
 fn capabilities(settings: &Settings) -> Value {
-    json!({"contract":1,"version":VERSION,"models":MODELS.iter().map(|m|json!({"id":m.id,"label":m.label,"languages":[m.language()],"installed":installed(m),"sizeBytes":size(m)})).collect::<Vec<_>>(),"inputFormats":["wav","mp3","flac","ogg/vorbis","aac","m4a","webm/vorbis","mkv","mp4"],"languages":["en","fa","auto"],"device":device(default_model(settings)),"limits":{"maxDurationSec":settings.server.max_duration_secs,"maxUploadBytes":settings.server.max_upload_bytes,"maxConcurrency":settings.server.max_concurrency,"maxQueue":settings.server.max_queue,"maxHandlers":settings.server.max_handlers}})
+    json!({"contract":1,"version":VERSION,"vowelReference":["avaznevis"],"models":MODELS.iter().map(|m|json!({"id":m.id,"label":m.label,"languages":[m.language()],"installed":installed(m),"sizeBytes":size(m)})).collect::<Vec<_>>(),"inputFormats":["wav","mp3","flac","ogg/vorbis","aac","m4a","webm/vorbis","mkv","mp4"],"languages":["en","fa","auto"],"device":device(default_model(settings)),"limits":{"maxDurationSec":settings.server.max_duration_secs,"maxUploadBytes":settings.server.max_upload_bytes,"maxConcurrency":settings.server.max_concurrency,"maxQueue":settings.server.max_queue,"maxHandlers":settings.server.max_handlers}})
 }
 fn health_json(missing: Value, auth: bool, models: BTreeSet<String>) -> Value {
     json!({"contract":1,"version":VERSION,"ready":missing.as_array().is_some_and(|m| m.is_empty()),"missing":missing,"auth":if auth {"token"} else {"none"},"modelsLoaded":models})
@@ -1452,6 +1495,29 @@ mod tests {
                 assert_eq!(reply["model"], "avaznevis");
                 assert_eq!(reply["language"], "fa");
             }
+        }
+    }
+
+    #[test]
+    fn reference_needs_persian_marks_and_avaznevis() {
+        let server = TestServer::start(Settings::default(), None, |_| Box::new(Fake));
+        for (model, reference, status) in [
+            ("avaznevis", "مِتا اَپِل", 200),
+            ("avaznevis", "متا", 400),
+            ("avaznevis", "ِ", 400),
+            ("whisper-tiny-en", "مِتا", 400),
+        ] {
+            let parts = [
+                ("file", b"clip".as_slice()),
+                ("model", model.as_bytes()),
+                ("vowelReference", reference.as_bytes()),
+            ];
+            assert_eq!(
+                server
+                    .request("POST", "/v1/transcribe", &body(&parts), "")
+                    .0,
+                status
+            );
         }
     }
 

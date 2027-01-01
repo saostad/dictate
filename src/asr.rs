@@ -580,6 +580,26 @@ impl Asr {
         }
     }
 
+    pub(crate) fn review_vowels(
+        &mut self,
+        piece: &crate::segment::Segment,
+        reference: &str,
+    ) -> anyhow::Result<crate::avaznevis::Transcript> {
+        let Engine::AvazNevis(model) = &mut self.engine else {
+            anyhow::bail!("Select AvazNevis to review vowels")
+        };
+        if piece.context.is_empty() {
+            return model.review(&piece.audio, reference, 0.);
+        }
+        let mut audio = piece.context.clone();
+        audio.extend_from_slice(&piece.audio);
+        model.review(
+            &audio,
+            reference,
+            piece.context.len() as f32 / crate::audio::TARGET_SAMPLE_RATE as f32,
+        )
+    }
+
     pub fn transcribe(&mut self, samples: &[f32]) -> anyhow::Result<String> {
         let result = match &mut self.engine {
             Engine::Parakeet(model) => model
